@@ -288,11 +288,18 @@ impl Player {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .px(self.u(24.))
-                    .text_center()
-                    .text_size(self.u(ROW_TEXT))
-                    .text_color(hsla(MUTED))
-                    .child(text),
+                    .child(
+                        // The text in a child of its own, at the list's
+                        // width: a flex container lays its text out at full
+                        // width, which clips the line with no ellipsis.
+                        div()
+                            .w_full()
+                            .px(self.u(24.))
+                            .text_center()
+                            .text_size(self.u(ROW_TEXT))
+                            .text_color(hsla(MUTED))
+                            .child(text),
+                    ),
             ),
             None => glass,
         }

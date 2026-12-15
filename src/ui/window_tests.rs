@@ -53,7 +53,7 @@ impl Drop for Folder {
 
 /// A short tone file the tests' FFmpeg writes, with tags.
 fn tone(name: &str, title: &str) -> PathBuf {
-    let mut args = fixtures::tone(44_100, 3.);
+    let mut args = fixtures::tone(44_100, 30.);
     for part in [
         "-metadata",
         &format!("title={title}"),
