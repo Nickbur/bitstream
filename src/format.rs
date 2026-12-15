@@ -538,10 +538,19 @@ mod tests {
             nothing_added(&two, false, false),
             "Nothing to add: no audio files among the 2 items"
         );
+        let root = PathBuf::from(if std::path::Path::new("D:/").is_absolute() {
+            "D:/"
+        } else {
+            "/"
+        });
         assert_eq!(
-            nothing_added(&[PathBuf::from("D:/")], true, false),
-            "D:/: no audio files in this folder or its subfolders. Choose another folder",
-            "a drive's root has no last part"
+            nothing_added(std::slice::from_ref(&root), true, false),
+            if std::path::Path::new("D:/").is_absolute() {
+                "D:/: no audio files in this folder or its subfolders. Choose another folder"
+            } else {
+                "/: no audio files in this folder or its subfolders. Choose another folder"
+            },
+            "a path root has no last part"
         );
     }
 

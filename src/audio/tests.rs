@@ -872,21 +872,27 @@ fn a_device_switch_after_the_decoder_reached_the_end_keeps_the_tail() {
 }
 
 /// A station through the whole engine: it loads with its name, its title
-/// reaches the window, and Stop lets it go.
+/// reaches the window, and Stop lets it go. A station decodes on a machine
+/// with an audio output; on a build server without one the title never
+/// comes, so it is checked only where it can (as a_file_plays_to_its_end
+/// checks Finish).
 #[test]
 fn a_station_plays_through_the_engine() {
     let station = station(None, Duration::ZERO);
     let _device = fixtures::device();
     let engine = Engine::start(0., 0., None);
     engine.load(station_track(&station), true);
-    let events = wait_for(&engine, |events, _| {
-        events.iter().any(|e| matches!(e, Event::StreamTitle(_)))
+    let events = wait_for(&engine, |events, engine| {
+        !events.is_empty()
+            && (engine.output_rate() == 0 || matches!(events.last(), Some(&Event::StreamTitle(_))))
     });
     assert!(
         matches!(&events[0], Event::Loaded(info) if info.station.as_deref() == Some("Night Jazz")),
         "{events:?}"
     );
-    assert!(events.contains(&Event::StreamTitle("Kalyna Drift - Late Trams".into())));
+    if engine.output_rate() > 0 {
+        assert!(events.contains(&Event::StreamTitle("Kalyna Drift - Late Trams".into())));
+    }
     engine.stop();
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(engine.status(), Status::Stopped);

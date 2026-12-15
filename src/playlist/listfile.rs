@@ -248,8 +248,15 @@ mod tests {
                 title: Some("Okean Elzy - Obijmy".into()),
                 duration: Some(245.6),
             },
+            // Outside the base: a relative path would come back under it,
+            // so it is absolute on every system (a drive on Windows, the
+            // root's folder elsewhere).
             Item {
-                location: file("E:/Other/live.flac"),
+                location: file(if std::path::Path::new("E:/").is_absolute() {
+                    "E:/Other/live.flac"
+                } else {
+                    "/Other/live.flac"
+                }),
                 title: None,
                 duration: None,
             },
@@ -273,12 +280,19 @@ mod tests {
     fn m3u_is_written_with_extinf_and_relative_paths() {
         let text = write(Kind::M3u8, &sample_items(), Path::new("D:/Music"));
         let sep = std::path::MAIN_SEPARATOR;
+        // sample_items keeps its second file absolute on every system (a
+        // drive on Windows, the root's folder elsewhere).
+        let outside = if std::path::Path::new("E:/").is_absolute() {
+            format!("E:{sep}Other{sep}live.flac")
+        } else {
+            String::from("/Other/live.flac")
+        };
         assert_eq!(
             text,
             format!(
                 "#EXTM3U\n\
                  #EXTINF:246,Okean Elzy - Obijmy\nOkean Elzy{sep}03 Obijmy.mp3\n\
-                 #EXTINF:-1,\nE:{sep}Other{sep}live.flac\n\
+                 #EXTINF:-1,\n{outside}\n\
                  #EXTINF:-1,Jazz FM\nhttp://radio.example.com:8000/jazz\n"
             )
         );
