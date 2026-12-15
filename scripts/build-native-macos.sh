@@ -85,10 +85,24 @@ fetch "https://github.com/vgmstream/vgmstream/archive/refs/tags/r2168.zip" \
     "$WORK/vgmstream.zip" "a21c2936029b605d919688b80179c21d24e22a5c519a6e6246067063de546380"
 unzip -q "$WORK/vgmstream.zip" -d "$WORK"
 rm -rf "$NATIVE/vgmstream"
+# vgmstream links its library with -Wl,--exclude-libs,ALL for any compiler
+# whose name matches "GNU|Clang", AppleClang too, and Apple's linker has no
+# such option. This file runs after vgmstream's CMakeLists and takes the
+# option off again, so vgmstream's source stays as it is.
+cat >"$WORK/vgmstream-macos.cmake" <<'EOF'
+function(bitstream_drop_exclude_libs)
+    if(TARGET libvgmstream_shared)
+        get_target_property(options libvgmstream_shared LINK_OPTIONS)
+        list(REMOVE_ITEM options "-Wl,--exclude-libs,ALL")
+        set_target_properties(libvgmstream_shared PROPERTIES LINK_OPTIONS "${options}")
+    endif()
+endfunction()
+cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL bitstream_drop_exclude_libs)
+EOF
 # shellcheck disable=SC2086
 PKG_CONFIG_PATH="$NATIVE/ffmpeg/lib/pkgconfig:$(brew --prefix)/lib/pkgconfig" \
     cmake -S "$WORK/vgmstream-r2168" -B "$WORK/vgmstream-build" $CMAKE_COMMON \
-    -DCMAKE_PREFIX_PATH="$NATIVE/ffmpeg" \
+    -DCMAKE_PREFIX_PATH="$NATIVE/ffmpeg" -DCMAKE_PROJECT_INCLUDE="$WORK/vgmstream-macos.cmake" \
     -DBUILD_CLI=OFF -DBUILD_V123=OFF -DBUILD_AUDACIOUS=OFF -DBUILD_SHARED_LIBS=ON -DUSE_CELT=OFF
 if ! grep -qF "AVCODEC_LIBRARIES:FILEPATH=$NATIVE/ffmpeg/lib/" "$WORK/vgmstream-build/CMakeCache.txt"; then
     echo "FAIL: vgmstream didn't take the FFmpeg in native/ffmpeg and would build its own with GPL parts" >&2
