@@ -73,10 +73,14 @@ cmake --install "$WORK/gme-build"
 cp "$WORK/libgme-0.6.6/license.txt" "$NATIVE/gme/LICENSE.txt"
 cp "$WORK/libgme-0.6.6/gme/ext/LICENSE" "$NATIVE/gme/LICENSE.emu2413.txt"
 
-# vgmstream r2168 as a dylib, on the LGPL FFmpeg in native/ffmpeg, found
-# through pkg-config. FFMPEG_PATH must stay unset: with it vgmstream's CMake
-# builds an FFmpeg of its own with --enable-gpl. CELT has no Homebrew
-# formula, so FSB files in CELT don't play on macOS.
+# vgmstream r2168 as a dylib, on the LGPL FFmpeg in native/ffmpeg.
+# FFMPEG_PATH must stay unset: with it vgmstream's CMake builds an FFmpeg of
+# its own with --enable-gpl, and it does the same when it finds no FFmpeg.
+# Its FindFFmpeg asks pkg-config but then looks for the headers and
+# libraries under PC_LIB<NAME>_* while pkg-config sets PC_<NAME>_*, so the
+# hints are empty: CMAKE_PREFIX_PATH points it at native/ffmpeg, and the
+# check after configuring stops the build if it took anything else. CELT has
+# no Homebrew formula, so FSB files in CELT don't play on macOS.
 fetch "https://github.com/vgmstream/vgmstream/archive/refs/tags/r2168.zip" \
     "$WORK/vgmstream.zip" "a21c2936029b605d919688b80179c21d24e22a5c519a6e6246067063de546380"
 unzip -q "$WORK/vgmstream.zip" -d "$WORK"
@@ -84,9 +88,10 @@ rm -rf "$NATIVE/vgmstream"
 # shellcheck disable=SC2086
 PKG_CONFIG_PATH="$NATIVE/ffmpeg/lib/pkgconfig:$(brew --prefix)/lib/pkgconfig" \
     cmake -S "$WORK/vgmstream-r2168" -B "$WORK/vgmstream-build" $CMAKE_COMMON \
+    -DCMAKE_PREFIX_PATH="$NATIVE/ffmpeg" \
     -DBUILD_CLI=OFF -DBUILD_V123=OFF -DBUILD_AUDACIOUS=OFF -DBUILD_SHARED_LIBS=ON -DUSE_CELT=OFF
-if grep -q 'FFMPEG_COMPILE' "$WORK/vgmstream-build/CMakeCache.txt"; then
-    echo "FAIL: vgmstream would build its own FFmpeg with GPL parts" >&2
+if ! grep -qF "AVCODEC_LIBRARIES:FILEPATH=$NATIVE/ffmpeg/lib/" "$WORK/vgmstream-build/CMakeCache.txt"; then
+    echo "FAIL: vgmstream didn't take the FFmpeg in native/ffmpeg and would build its own with GPL parts" >&2
     exit 1
 fi
 cmake --build "$WORK/vgmstream-build" --parallel "$JOBS" --target libvgmstream_shared
