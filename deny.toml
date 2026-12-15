@@ -1,0 +1,55 @@
+# cargo-deny policy for Bitstream. `npm run build` runs
+# `cargo deny check licenses bans sources`; advisories need the network, so
+# they are not part of the build: run `cargo deny check advisories` by hand
+# before a release.
+
+[graph]
+# The platforms Bitstream ships for.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+# The same list as `accepted` in about.toml: a new licence fails the build and
+# gets a conscious review. Permissive licences only (BSL-1.0 is the Boost
+# licence, not the Business Source License), plus MPL-2.0 for crates used
+# unmodified (per-file copyleft); never strong copyleft.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "CC0-1.0",
+    "MPL-2.0",
+]
+confidence-threshold = 0.9
+
+[licenses.private]
+ignore = true
+
+[bans]
+# GPUI's tree pulls several versions of common crates; that is upstream's
+# choice and not actionable here, so duplicates are not reported.
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+# crates.io only.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

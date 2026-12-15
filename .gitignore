@@ -1,0 +1,17 @@
+/target
+.DS_Store
+
+# Native libraries (FFmpeg), fetched or built per BUILD.md: never committed
+/native/
+
+# npm (package.json is a command list only: never commit its lockfile or deps)
+node_modules/
+package-lock.json
+
+# Vitest coverage of the build-time scripts
+coverage/
+
+# Editor: only the shared settings are versioned
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json

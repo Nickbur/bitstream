@@ -1,0 +1,31 @@
+{
+    "name": "bitstream",
+    "private": true,
+    "version": "1.0.0",
+    "license": "MIT OR Apache-2.0",
+    "type": "module",
+    "description": "Command list for the Bitstream Rust project: cargo, plus the Node tools that check formatting and copy.",
+    "scripts": {
+        "serve": "cargo run",
+        "fix": "prettier --write --log-level warn . && cargo fmt --all && cargo clippy --fix --allow-dirty --allow-staged --all-targets",
+        "build": "prettier --check . && node scripts/unslop-check.mjs && cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo deny check licenses bans sources && vitest run && cargo llvm-cov clean --workspace && cargo llvm-cov --release --no-report && cargo llvm-cov report --release --json --summary-only --output-path target/llvm-cov-summary.json && node scripts/coverage-check.mjs target/llvm-cov-summary.json && cargo build --release",
+        "re-install-deps": "cargo clean && cargo build",
+        "license-check": "cargo about generate about.hbs > THIRD-PARTY-NOTICES",
+        "prepare": "husky || exit 0"
+    },
+    "devDependencies": {
+        "@vitest/coverage-v8": "5.0.3",
+        "husky": "9.1.7",
+        "lint-staged": "17.6.0",
+        "prettier": "3.9.9",
+        "vite": "8.3.2",
+        "vitest": "5.0.3"
+    },
+    "lint-staged": {
+        "*.rs": "rustfmt --edition 2024",
+        "*": "prettier --write --ignore-unknown"
+    },
+    "engines": {
+        "node": ">=24.16.0"
+    }
+}

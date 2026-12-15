@@ -1,0 +1,133 @@
+# The same gate as `npm run build`, for every push and pull request, on both
+# systems Bitstream runs on, with the native libraries of spec 10 in place
+# (BUILD.md). Pull requests from forks run here too: this workflow reads no
+# secrets and writes nothing.
+name: CI
+
+on:
+    push:
+        branches: [main, develop]
+    pull_request:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: ci-${{ github.ref }}
+    cancel-in-progress: true
+
+env:
+    CARGO_DENY_VERSION: 0.20.2
+    CARGO_LLVM_COV_VERSION: 0.9.2
+
+jobs:
+    ffmpeg:
+        uses: ./.github/workflows/ffmpeg-windows.yml
+
+    windows:
+        name: Build (Windows)
+        needs: ffmpeg
+        runs-on: windows-latest
+        defaults:
+            run:
+                shell: bash
+        steps:
+            - uses: actions/checkout@v7
+
+            - uses: actions/download-artifact@v8
+              with:
+                  name: ffmpeg-windows
+                  path: native/ffmpeg
+
+            # bindgen needs libclang from LLVM 20 or 21 (BUILD.md, "FFmpeg").
+            - name: LLVM 20
+              shell: pwsh
+              run: |
+                  choco install llvm --version=20.1.8 --allow-downgrade -y --no-progress
+                  "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+
+            # libopenmpt, Game_Music_Emu, vgmstream, FluidSynth and the tests'
+            # FFmpeg, each checked by its SHA-256 (two built with CMake, which
+            # the runner has).
+            - id: native
+              uses: actions/cache@v5
+              with:
+                  path: |
+                      native/openmpt
+                      native/gme
+                      native/vgmstream
+                      native/fluidsynth
+                      native/ffmpeg-tools
+                  key: native-windows-${{ hashFiles('scripts/get-native-windows.ps1') }}
+
+            - name: Native libraries
+              if: steps.native.outputs.cache-hit != 'true'
+              shell: pwsh
+              run: powershell -ExecutionPolicy Bypass -File scripts/get-native-windows.ps1
+
+            - name: Rust
+              run: rustup update stable && rustup default stable && rustup component add llvm-tools-preview
+
+            - uses: Swatinem/rust-cache@v2
+
+            # `npm run build` runs `cargo deny` (deny.toml) and `cargo llvm-cov`
+            # (the coverage gate); the cache above keeps the installed binaries.
+            - name: cargo-deny and cargo-llvm-cov
+              run: |
+                  cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked
+                  cargo install cargo-llvm-cov --version "$CARGO_LLVM_COV_VERSION" --locked
+
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+
+            # No lockfile in the repository, so `npm install`, never `npm ci`.
+            - name: Node tools
+              run: npm install
+
+            - name: Build
+              run: npm run build
+
+    macos:
+        name: Build (macOS)
+        runs-on: macos-latest
+        steps:
+            - uses: actions/checkout@v7
+
+            - name: Homebrew tools and libraries
+              run: |
+                  brew install llvm@21 pkg-config nasm cmake lame opus libvorbis libopenmpt mpg123 speex libsndfile
+                  echo "LIBCLANG_PATH=$(brew --prefix llvm@21)/lib" >> "$GITHUB_ENV"
+
+            # FFmpeg (shipped and tests'), Game_Music_Emu, vgmstream and
+            # FluidSynth, built from their source (BUILD.md); libopenmpt from
+            # Homebrew.
+            - id: native
+              uses: actions/cache@v5
+              with:
+                  path: native
+                  key: native-macos-${{ runner.arch }}-${{ hashFiles('scripts/build-ffmpeg-macos.sh', 'scripts/ffmpeg-audio.sh', 'scripts/build-native-macos.sh') }}
+
+            - name: Native libraries
+              if: steps.native.outputs.cache-hit != 'true'
+              run: sh scripts/build-ffmpeg-macos.sh && sh scripts/build-native-macos.sh
+
+            - name: Rust
+              run: rustup update stable && rustup default stable && rustup component add llvm-tools-preview
+
+            - uses: Swatinem/rust-cache@v2
+
+            - name: cargo-deny and cargo-llvm-cov
+              run: |
+                  cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked
+                  cargo install cargo-llvm-cov --version "$CARGO_LLVM_COV_VERSION" --locked
+
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+
+            - name: Node tools
+              run: npm install
+
+            - name: Build
+              run: npm run build

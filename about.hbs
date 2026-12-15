@@ -1,0 +1,26 @@
+================================================================================
+Bitstream: third-party software notices
+================================================================================
+
+Bitstream is licensed under MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE). The
+compiled Bitstream application includes the open-source crates listed below;
+the bitstream crate itself appears under its own two licences. Each crate is
+provided under the licence reproduced with it; all copyright notices are
+retained as required. The source of every crate is on crates.io under its name
+and version.
+
+Regenerate after dependency changes: npm run license-check
+
+{{#each licenses}}
+================================================================================
+{{{name}}} ({{id}})
+================================================================================
+
+Used by:
+{{#each used_by}}
+  - {{crate.name}} {{crate.version}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

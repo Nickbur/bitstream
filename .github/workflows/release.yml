@@ -1,0 +1,335 @@
+# A tag `vX.Y.Z` builds the release: a signed Windows installer and portable
+# ZIP, signed and notarized macOS disk images for Apple Silicon and Intel, the
+# update archives and their signatures, latest.json for the in-app updater and
+# SHA256SUMS.txt. Everything lands in a draft GitHub release; publishing the
+# draft is the owner's click, and it starts `packages.yml`.
+#
+# Each package carries the native libraries of spec 10 the binary loads, picked
+# by scripts/stage-native.mjs, their notices (NATIVE-NOTICES) and the MIDI
+# sound bank (BUILD.md, "Packages and releases").
+#
+# Secrets live in the `release` environment, so workflows from forks never
+# see them.
+name: Release
+
+on:
+    push:
+        tags: ['v*.*.*']
+
+permissions:
+    contents: read
+
+env:
+    CARGO_PACKAGER_VERSION: 0.11.8
+
+jobs:
+    ffmpeg:
+        uses: ./.github/workflows/ffmpeg-windows.yml
+
+    windows:
+        name: Windows installer
+        needs: ffmpeg
+        runs-on: windows-latest
+        environment: release
+        permissions:
+            contents: read
+            actions: read
+        outputs:
+            signed: ${{ steps.signing.outputs.signed }}
+        env:
+            SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+            CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY }}
+            CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD }}
+        defaults:
+            run:
+                shell: bash
+        steps:
+            - uses: actions/checkout@v7
+
+            - name: The tag matches Cargo.toml
+              run: |
+                  version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+                  if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+                      echo "FAIL: tag $GITHUB_REF_NAME, Cargo.toml $version"
+                      exit 1
+                  fi
+
+            - uses: actions/download-artifact@v8
+              with:
+                  name: ffmpeg-windows
+                  path: native/ffmpeg
+
+            - name: LLVM 20
+              shell: pwsh
+              run: |
+                  choco install llvm --version=20.1.8 --allow-downgrade -y --no-progress
+                  "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+
+            - id: native
+              uses: actions/cache@v5
+              with:
+                  path: |
+                      native/openmpt
+                      native/gme
+                      native/vgmstream
+                      native/fluidsynth
+                      native/ffmpeg-tools
+                  key: native-windows-${{ hashFiles('scripts/get-native-windows.ps1') }}
+
+            - name: Native libraries
+              if: steps.native.outputs.cache-hit != 'true'
+              shell: pwsh
+              run: powershell -ExecutionPolicy Bypass -File scripts/get-native-windows.ps1
+
+            - name: Rust
+              run: rustup update stable && rustup default stable
+
+            - uses: Swatinem/rust-cache@v2
+
+            - name: cargo-packager
+              run: cargo install cargo-packager --version "$CARGO_PACKAGER_VERSION" --locked
+
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+
+            - name: Build
+              run: cargo build --release
+
+            - name: Signing
+              id: signing
+              run: echo "signed=${{ env.SIGNPATH_API_TOKEN != '' }}" >> "$GITHUB_OUTPUT"
+
+            # Windows signing goes through SignPath (free for open source).
+            # Without its token the release ships unsigned.
+            - name: Upload the executable for signing
+              if: env.SIGNPATH_API_TOKEN != ''
+              id: unsigned-exe
+              uses: actions/upload-artifact@v7
+              with:
+                  name: unsigned-exe
+                  path: target/release/bitstream.exe
+                  if-no-files-found: error
+
+            - name: Sign the executable
+              if: env.SIGNPATH_API_TOKEN != ''
+              uses: signpath/github-action-submit-signing-request@v3
+              with:
+                  api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+                  organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+                  project-slug: bitstream
+                  signing-policy-slug: release-signing
+                  artifact-configuration-slug: executable
+                  github-artifact-id: ${{ steps.unsigned-exe.outputs.artifact-id }}
+                  wait-for-completion: true
+                  wait-for-completion-timeout-in-seconds: 3600
+                  output-artifact-directory: target/release
+
+            # The DLLs the binary loads and Microsoft's C++ runtime, nothing
+            # else; it stops if NATIVE-NOTICES misses one.
+            - name: Stage the native libraries
+              run: node scripts/stage-native.mjs
+
+            # The binary is already built (and signed), so packaging only wraps it.
+            - name: Package the installer
+              run: |
+                  cargo packager --release --formats nsis
+                  mkdir -p dist
+                  cp target/packages/*-setup.exe dist/Bitstream-win-x64.exe
+
+            - name: Upload the installer for signing
+              if: env.SIGNPATH_API_TOKEN != ''
+              id: unsigned-setup
+              uses: actions/upload-artifact@v7
+              with:
+                  name: unsigned-setup
+                  path: dist/Bitstream-win-x64.exe
+                  if-no-files-found: error
+
+            - name: Sign the installer
+              if: env.SIGNPATH_API_TOKEN != ''
+              uses: signpath/github-action-submit-signing-request@v3
+              with:
+                  api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+                  organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+                  project-slug: bitstream
+                  signing-policy-slug: release-signing
+                  artifact-configuration-slug: installer
+                  github-artifact-id: ${{ steps.unsigned-setup.outputs.artifact-id }}
+                  wait-for-completion: true
+                  wait-for-completion-timeout-in-seconds: 3600
+                  output-artifact-directory: dist
+
+            # The same files as the installer, in one folder.
+            - name: Portable ZIP
+              shell: pwsh
+              run: |
+                  $files = @("target/release/bitstream.exe", "assets/soundfont/GeneralUser-GS.sf3", "LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-NOTICES", "NATIVE-NOTICES") + (Get-ChildItem target/package/windows).FullName
+                  Compress-Archive -Path $files -DestinationPath dist/Bitstream-win-x64-portable.zip
+
+            # The in-app updater only installs a download whose signature
+            # matches the key built into Bitstream (src/update.rs).
+            - name: Sign the update
+              run: cargo packager signer sign dist/Bitstream-win-x64.exe
+
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: windows
+                  path: dist/
+                  if-no-files-found: error
+
+    # Each architecture on its own runner: the native libraries come from
+    # Homebrew and from source for that machine.
+    macos:
+        name: macOS disk image (${{ matrix.arch }})
+        runs-on: ${{ matrix.runner }}
+        environment: release
+        strategy:
+            matrix:
+                include:
+                    - arch: arm64
+                      runner: macos-latest
+                      target: aarch64-apple-darwin
+                    - arch: x64
+                      runner: macos-15-intel
+                      target: x86_64-apple-darwin
+        env:
+            APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+            APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+            APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+            APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+            CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY }}
+            CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD }}
+        steps:
+            - uses: actions/checkout@v7
+
+            - name: The tag matches Cargo.toml
+              run: |
+                  version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+                  if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+                      echo "FAIL: tag $GITHUB_REF_NAME, Cargo.toml $version"
+                      exit 1
+                  fi
+
+            # Without the Developer ID certificate and notarization the app
+            # can't be opened on a current Mac, so there is no unsigned build.
+            - name: Signing secrets are set
+              run: |
+                  for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY APPLE_API_ISSUER; do
+                      if [ -z "${!name}" ]; then
+                          echo "FAIL: the release environment has no $name"
+                          exit 1
+                      fi
+                  done
+
+            - name: Notarization key file
+              env:
+                  APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+              run: |
+                  key="$RUNNER_TEMP/AuthKey_$APPLE_API_KEY.p8"
+                  printf '%s\n' "$APPLE_API_PRIVATE_KEY" > "$key"
+                  echo "APPLE_API_KEY_PATH=$key" >> "$GITHUB_ENV"
+
+            - name: Homebrew tools and libraries
+              run: |
+                  brew install llvm@21 pkg-config nasm cmake lame opus libvorbis libopenmpt mpg123 speex libsndfile
+                  echo "LIBCLANG_PATH=$(brew --prefix llvm@21)/lib" >> "$GITHUB_ENV"
+
+            - id: native
+              uses: actions/cache@v5
+              with:
+                  path: native
+                  key: native-macos-${{ runner.arch }}-${{ hashFiles('scripts/build-ffmpeg-macos.sh', 'scripts/ffmpeg-audio.sh', 'scripts/build-native-macos.sh') }}
+
+            - name: Native libraries
+              if: steps.native.outputs.cache-hit != 'true'
+              run: sh scripts/build-ffmpeg-macos.sh && sh scripts/build-native-macos.sh
+
+            - name: Rust
+              run: rustup update stable && rustup default stable && rustup target add ${{ matrix.target }}
+
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  key: ${{ matrix.target }}
+
+            - name: cargo-packager
+              run: cargo install cargo-packager --version "$CARGO_PACKAGER_VERSION" --locked
+
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+
+            - name: Build
+              run: cargo build --release --target ${{ matrix.target }}
+
+            # The dylibs the binary loads go to target/package/macos, named
+            # @rpath/<file>; the binary loses the build machine's search paths;
+            # the packager settings with them as frameworks go to
+            # target/package/macos-packager.json.
+            - name: Stage the native libraries
+              run: node scripts/stage-native.mjs target/${{ matrix.target }}/release
+
+            # Signs the libraries, signs and notarizes Bitstream.app, makes the
+            # .dmg, and with the update key set, Bitstream.app.tar.gz and its
+            # signature.
+            - name: Package, sign and notarize
+              run: |
+                  cargo packager --config target/package/macos-packager.json --release --target ${{ matrix.target }} --formats app,dmg
+                  mkdir -p dist
+                  cp target/packages/*.dmg dist/Bitstream-mac-${{ matrix.arch }}.dmg
+                  cp target/packages/*.app.tar.gz dist/Bitstream-mac-${{ matrix.arch }}.app.tar.gz
+                  cp target/packages/*.app.tar.gz.sig dist/Bitstream-mac-${{ matrix.arch }}.app.tar.gz.sig
+
+            # cargo-packager notarizes the app but only signs the disk image,
+            # and Gatekeeper rejects a signed disk image that isn't notarized.
+            # Stapling fails unless Apple accepted the submission.
+            - name: Notarize the disk image
+              run: |
+                  dmg=dist/Bitstream-mac-${{ matrix.arch }}.dmg
+                  xcrun notarytool submit "$dmg" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" --wait
+                  xcrun stapler staple "$dmg"
+                  spctl -a -vv -t open --context context:primary-signature "$dmg"
+
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: macos-${{ matrix.arch }}
+                  path: dist/
+                  if-no-files-found: error
+
+    draft:
+        name: Draft release
+        needs: [windows, macos]
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+        steps:
+            - uses: actions/checkout@v7
+
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+
+            - uses: actions/download-artifact@v8
+              with:
+                  path: dist
+                  pattern: '{windows,macos-*}'
+                  merge-multiple: true
+
+            - name: Manifests and checksums
+              run: node scripts/release.mjs dist "${GITHUB_REF_NAME#v}"
+
+            # SignPath Foundation asks every release it signed to say so.
+            - name: Draft the GitHub release
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  SIGNED: ${{ needs.windows.outputs.signed }}
+              run: |
+                  version="${GITHUB_REF_NAME#v}"
+                  notes="What changed: https://burakov.net/projects/bitstream/changelog/. Check a download against SHA256SUMS.txt."
+                  if [ "$SIGNED" = "true" ]; then
+                      notes="$notes"$'\n\n'"Free code signing provided by SignPath.io, certificate by SignPath Foundation."
+                  fi
+                  gh release create "$GITHUB_REF_NAME" --draft \
+                      --title "Bitstream $version" \
+                      --notes "$notes" \
+                      dist/Bitstream-* dist/latest.json dist/SHA256SUMS.txt

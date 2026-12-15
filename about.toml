@@ -1,0 +1,38 @@
+# cargo-about configuration for Bitstream's third-party notices.
+#
+# `npm run license-check` regenerates THIRD-PARTY-NOTICES from it; run it after
+# any dependency change and commit the result. Bitstream itself is MIT OR
+# Apache-2.0 (LICENSE-MIT, LICENSE-APACHE); this file governs only the notices
+# of the crates compiled into the binary, which MIT, Apache-2.0, BSD and the
+# others require to ship with it.
+#
+# Permissive licences only (BSL-1.0 is the Boost licence, not the Business
+# Source License), plus MPL-2.0 for crates used unmodified (its
+# copyleft is per file: the notices name the crate, whose source is on
+# crates.io). cargo-about fails on any licence not listed here; keep this list
+# and the `allow` list in deny.toml identical.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "CC0-1.0",
+    "MPL-2.0",
+]
+
+# The platforms Bitstream ships for: the notices cover their dependency graphs.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+
+# Build- and dev-only dependencies are not shipped in the binary.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true

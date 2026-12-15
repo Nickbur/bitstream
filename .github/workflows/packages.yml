@@ -1,0 +1,76 @@
+# Publishing a release puts the new version into the package managers: the
+# Scoop bucket and the Homebrew tap (repositories of their own) and winget (a
+# pull request to microsoft/winget-pkgs). Each step runs only once its token is
+# in the `release` environment; without it that channel is skipped.
+name: Package managers
+
+on:
+    release:
+        types: [published]
+
+permissions:
+    contents: read
+
+jobs:
+    update:
+        name: Scoop, Homebrew, winget
+        runs-on: windows-latest
+        environment: release
+        env:
+            TAG: ${{ github.event.release.tag_name }}
+            SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+            HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+            WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        defaults:
+            run:
+                shell: bash
+        steps:
+            - uses: actions/checkout@v7
+
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+
+            - name: Download the release
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: gh release download "$TAG" --dir dist
+
+            - name: Manifests
+              run: node scripts/release.mjs dist "${TAG#v}"
+
+            - name: Git identity
+              run: |
+                  git config --global user.name "github-actions[bot]"
+                  git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            - name: Scoop bucket
+              if: env.SCOOP_BUCKET_TOKEN != ''
+              run: |
+                  git clone "https://x-access-token:$SCOOP_BUCKET_TOKEN@github.com/Nickbur/scoop-bucket.git" bucket
+                  mkdir -p bucket/bucket
+                  cp dist/packaging/scoop/bitstream.json bucket/bucket/bitstream.json
+                  cd bucket
+                  git add bucket/bitstream.json
+                  git commit -m "bitstream: update to ${TAG#v}"
+                  git push
+
+            - name: Homebrew tap
+              if: env.HOMEBREW_TAP_TOKEN != ''
+              run: |
+                  git clone "https://x-access-token:$HOMEBREW_TAP_TOKEN@github.com/Nickbur/homebrew-tap.git" tap
+                  mkdir -p tap/Casks
+                  cp dist/packaging/homebrew/bitstream.rb tap/Casks/bitstream.rb
+                  cd tap
+                  git add Casks/bitstream.rb
+                  git commit -m "bitstream: update to ${TAG#v}"
+                  git push
+
+            # wingetcreate opens the pull request from the token owner's fork of
+            # microsoft/winget-pkgs; the first submission of a package goes the same way.
+            - name: winget
+              if: env.WINGET_TOKEN != ''
+              shell: pwsh
+              run: |
+                  Invoke-WebRequest https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
+                  .\wingetcreate.exe submit --token $env:WINGET_TOKEN dist/packaging/winget

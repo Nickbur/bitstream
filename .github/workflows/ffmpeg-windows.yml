@@ -1,0 +1,38 @@
+# The FFmpeg Bitstream ships on Windows, cross-compiled on Linux by
+# scripts/build-ffmpeg-windows.sh (BUILD.md, "FFmpeg"): FFmpeg 8.1.4 from
+# ffmpeg.org, checked by its SHA-256, audio only, LGPL 2.1 or later. The
+# result is cached until the scripts change, and handed to the Windows jobs
+# of ci.yml and release.yml as the artifact `ffmpeg-windows`.
+name: FFmpeg for Windows
+
+on:
+    workflow_call:
+
+permissions:
+    contents: read
+
+jobs:
+    build:
+        name: FFmpeg for Windows
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v7
+
+            - id: cache
+              uses: actions/cache@v5
+              with:
+                  path: native/ffmpeg
+                  key: ffmpeg-windows-${{ hashFiles('scripts/build-ffmpeg-windows.sh', 'scripts/ffmpeg-audio.sh') }}
+
+            - name: Build
+              if: steps.cache.outputs.cache-hit != 'true'
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y --no-install-recommends gcc libc6-dev gcc-mingw-w64-x86-64-win32 nasm make pkgconf curl ca-certificates xz-utils
+                  sh scripts/build-ffmpeg-windows.sh
+
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: ffmpeg-windows
+                  path: native/ffmpeg/
+                  if-no-files-found: error

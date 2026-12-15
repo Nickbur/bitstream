@@ -1,0 +1,178 @@
+[package]
+name = "bitstream"
+version = "1.0.0"
+edition = "2024"
+description = "An audio player for Windows and macOS: one compact window with a spectrum visualizer, a 10-band equalizer and a playlist."
+authors = ["burakov"]
+homepage = "https://burakov.net/projects/bitstream/"
+repository = "https://github.com/Nickbur/bitstream"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["audio", "player", "music", "equalizer", "visualizer"]
+categories = ["gui", "multimedia::audio"]
+
+# Installers, via `cargo packager` (BUILD.md, "Packages and releases"): a
+# per-user NSIS setup on Windows, Bitstream.app and a .dmg on macOS. There is
+# no `before-packaging-command`: the binary is built first, as its own step, so
+# packaging never rebuilds a binary that was already signed.
+[package.metadata.packager]
+product-name = "Bitstream"
+identifier = "net.burakov.Bitstream"
+publisher = "burakov"
+copyright = "Copyright (c) 2026 Mykola Burakov"
+category = "Music"
+out-dir = "target/packages"
+icons = ["assets/icon.png", "assets/icon.ico", "assets/icon.icns"]
+binaries = [{ path = "bitstream", main = true }]
+# What ships beside the binary (spec 10, 14): the notices of the crates
+# (`npm run license-check` regenerates THIRD-PARTY-NOTICES) and of the native
+# libraries (`node scripts/native-notices.mjs`), the MIDI sound bank, and on
+# Windows the DLLs `node scripts/stage-native.mjs` picked from what the binary
+# loads. macOS takes its libraries as frameworks through the configuration
+# that script writes (BUILD.md, "Packages and releases").
+resources = [
+    "THIRD-PARTY-NOTICES",
+    "NATIVE-NOTICES",
+    "assets/soundfont/GeneralUser-GS.sf3",
+    "target/package/windows/*",
+]
+# The document types of the macOS app (spec 8): every format of spec 10, then
+# the playlists, the same lists `crate::associations` registers on Windows (a
+# test keeps them equal). The Windows installer doesn't use them: Bitstream
+# registers its file types itself (`--register-file-types`).
+file-associations = [
+    { name = "Audio file", role = "viewer", extensions = [
+        "mp3", "mp2", "m4a", "m4b", "mp4", "aac", "flac", "ogg", "oga", "opus", "wma", "ape", "wv",
+        "mpc", "tta", "wav", "aif", "aiff", "dsf", "dff", "ac3", "eac3", "dts", "thd", "mka", "mkv",
+        "webm", "mptm", "mod", "s3m", "xm", "it", "667", "669", "amf", "ams", "c67", "cba", "dbm",
+        "digi", "dmf", "dsm", "dsym", "dtm", "etx", "far", "fc", "fc13", "fc14", "fmt", "fst", "ftm",
+        "imf", "ims", "ice", "j2b", "m15", "mdl", "med", "mms", "mt2", "mtm", "mus", "nst", "okt",
+        "plm", "psm", "pt36", "ptm", "puma", "rtm", "sfx", "sfx2", "smod", "st26", "stk", "stm", "stx",
+        "stp", "symmod", "tcb", "gmc", "gtk", "gt2", "ult", "unic", "wow", "xmf", "gdm", "mo3", "oxm",
+        "umx", "xpk", "ppm", "mmcmp", "ay", "gbs", "gym", "hes", "kss", "nsf", "nsfe", "sap", "sp2",
+        "spc", "vgm", "vgz", "adx", "ahx", "aax", "aix", "hca", "acb", "awb", "adp", "ads", "afc",
+        "ast", "at3", "at9", "bcstm", "bcwav", "bfstm", "bfwav", "bwav", "brstm", "brwav", "bnsf",
+        "bnk", "cks", "csmp", "dsp", "fsb", "genh", "hps", "idsp", "ktss", "kvs", "lopus", "mca",
+        "mib", "msf", "nub", "nus3audio", "nus3bank", "rsd", "rws", "sab", "scd", "sgd", "ss2", "strm",
+        "swav", "txtp", "vag", "vgs", "vpk", "wem", "xa", "xma", "xvag", "xwav", "xwb", "xwm", "mid",
+        "midi", "kar", "rmi"
+    ] },
+    { name = "Playlist", role = "viewer", extensions = ["cue", "m3u", "m3u8", "pls"] },
+]
+
+# Installs into %LOCALAPPDATA%\Programs\Bitstream without asking for
+# administrator rights. The template adds `bitstream --quit` before files are
+# replaced and removes Bitstream's own registry entries on uninstall.
+[package.metadata.packager.nsis]
+installer-mode = "currentUser"
+template = "packaging/windows/installer.nsi"
+installer-icon = "assets/icon.ico"
+sidebar-image = "assets/installer-sidebar.bmp"
+appdata-paths = ["$APPDATA/burakov/Bitstream"]
+
+# Signed with the Developer ID certificate the release workflow imports
+# (APPLE_CERTIFICATE), then notarized and stapled. A macOS package without it
+# can't be opened by most people, so packaging for macOS requires it.
+[package.metadata.packager.macos]
+signing-identity = "Developer ID Application"
+
+# An exception to a lint states why, like `eslint-disable -- <reason>` in JavaScript:
+# write `#[expect(lint, reason = "...")]`.
+[lints.clippy]
+allow_attributes_without_reason = "deny"
+
+# Debug builds optimize the dependencies: unoptimized, the resampler can't
+# keep up with a 96 kHz FLAC in real time, and `cargo run` would stutter.
+# The player's own code stays unoptimized for debugging; FFmpeg comes built.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+panic = "abort"
+
+[dependencies]
+anyhow = "1.0.104"
+auto-launch = "0.6.0"
+cargo-packager-updater = "0.2.3"
+# Audio output: WASAPI on Windows, Core Audio on macOS.
+cpal = "0.18.2"
+directories = "6.0.0"
+# CUE sheets and old M3U files written in a Windows code page.
+encoding_rs = "0.8.44"
+env_logger = "0.11.11"
+fastrand = "2.5.0"
+# VGZ files are gzip-compressed VGM; Game_Music_Emu is built without zlib,
+# so they are unpacked before it reads them (spec 10).
+flate2 = "1.1.11"
+gpui-kit = "=0.13.0"
+# Shift+Alt+B / N / P while another app is in front (spec 7).
+global-hotkey = "0.11.0"
+# A cover picked for a file is stored as a JPEG of at most 1000 x 1000
+# (spec 6.1, BS45); the tray tests read the tray PNGs with it too.
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+# Tags and stream properties of the files in the playlist.
+lofty = "0.26.0"
+log = "0.4.34"
+rfd = "0.17.2"
+# Find info asks MusicBrainz (spec 6.1): the HTTP client the updater already
+# brings, with the same features, so no crate is added.
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+# FFmpeg, the decoder of every format in spec 10 and of internet radio,
+# linked dynamically to its LGPL libraries (.cargo/config.toml, BUILD.md).
+rsmpeg = "0.18.0"
+# The decoded signal's way from the decoder thread to the audio callback.
+rtrb = "0.4.1"
+# Converts a track's sample rate to the output device's (spec 9).
+rubato = { version = "5.1.1", default-features = false }
+rustfft = "6.4.1"
+# Find info recognises a track by its sound (spec 6.1, BS44): the Chromaprint
+# fingerprint AcoustID matches, in pure Rust (MIT), no native library.
+rusty-chromaprint = "0.3.0"
+# The OS window behind the GPUI window: its square frame, hiding it to the
+# tray, Always on top.
+raw-window-handle = "0.6"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+single-instance = "0.3.3"
+# Media keys and the system media panel: the Windows media flyout, Now
+# Playing on macOS (spec 7). Its default feature is the Linux D-Bus backend.
+souvlaki = { version = "0.9.3", default-features = false }
+tray-icon = "0.28.0"
+
+[dev-dependencies]
+# GPUI's test platform: the window tests open the player window off screen,
+# press its keys and buttons and read what it shows (owner's choice E4-G1).
+gpui-kit = { version = "=0.13.0", features = ["test-support"] }
+
+# Windows-only: embeds assets/icon.ico into the .exe (Explorer/taskbar icon).
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+# Windows-only: square window corners on Windows 11, the window edge colour,
+# hide the window to the tray and restore it, snapping to the screen edges
+# while dragged, the track-change card that takes no focus, the key a typed
+# letter comes from (a hotkey set in another layout), telling Explorer its
+# menu changed; the installer's registry key and the Explorer menu.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+# WASAPI exclusive mode (spec 9), which cpal doesn't offer: the same
+# `windows` crates cpal is built on, so nothing new enters the tree.
+# `windows-core` carries the macro that implements the default-device
+# notification.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_UI_Shell_PropertiesSystem"] }
+windows-core = "0.62"
+winreg = "0.56.0"
+
+# Unix-only: tells a copy running from a read-only disk image apart.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# macOS-only: answers the "reopen" Apple event (Dock icon, opening the app
+# again), makes the window borderless and moves it while it snaps to the
+# screen edges.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.4"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSFileManager", "NSGeometry", "NSString", "NSURL"] }

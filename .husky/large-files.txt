@@ -1,0 +1,3 @@
+# Files the pre-commit guard lets through above 2 MB (one shell glob per line; * also matches /).
+# The MIDI SoundFont ships with the app (spec 4, BS17).
+assets/soundfont/GeneralUser-GS.sf3

@@ -1,0 +1,7 @@
+# Where the FFmpeg the player links to lives (BUILD.md, "FFmpeg"): its headers,
+# for the bindings `rsmpeg` generates, and its libraries, linked dynamically
+# (spec 10: LGPL only as separate DLL / dylib files). `native/` is gitignored.
+[env]
+FFMPEG_INCLUDE_DIR = { value = "native/ffmpeg/include", relative = true }
+FFMPEG_LIBS_DIR = { value = "native/ffmpeg/lib", relative = true }
+FFMPEG_LINK_MODE = "dynamic"
