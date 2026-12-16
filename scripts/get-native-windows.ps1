@@ -13,8 +13,10 @@
 # libsndfile LGPL-2.1+ (libsndfile with FLAC, Vorbis and Opus inside, BSD).
 # All DLLs are used unmodified.
 #
-# Needs CMake (winget install Kitware.CMake) and the Visual Studio 2022 C++
-# build tools, which Rust already needs for its linker.
+# Needs CMake (winget install Kitware.CMake) and the Visual Studio C++ build
+# tools, 2022 or newer, which Rust already needs for its linker. CMake picks
+# the newest Visual Studio it finds: GitHub's Windows runners no longer have
+# 2022, so the generator isn't named.
 #
 # Usage, from the repository folder:
 #   powershell -ExecutionPolicy Bypass -File scripts\get-native-windows.ps1
@@ -66,7 +68,7 @@ Get-Checked "https://github.com/libgme/game-music-emu/releases/download/0.6.6/li
     "$work\libgme.zip" "2d25cb6da40afbd7c93f65c60f93888ac4265507b36681cee800bac537bd3231"
 Expand-Archive "$work\libgme.zip" "$work\gme" -Force
 $source = "$work\gme\libgme-0.6.6"
-cmake -S $source -B "$work\gme-build" -G "Visual Studio 17 2022" -A x64 `
+cmake -S $source -B "$work\gme-build" -A x64 `
     -DGME_BUILD_SHARED=ON -DGME_BUILD_STATIC=OFF -DGME_ZLIB=OFF -DGME_YM2612_EMU=Nuked `
     -DGME_BUILD_EXAMPLES=OFF -DGME_BUILD_TESTING=OFF
 if ($LASTEXITCODE -ne 0) { Write-Error "FAIL: Game_Music_Emu didn't configure" }
@@ -85,7 +87,7 @@ Get-Checked "https://github.com/vgmstream/vgmstream/archive/refs/tags/r2168.zip"
     "$work\vgmstream.zip" "a21c2936029b605d919688b80179c21d24e22a5c519a6e6246067063de546380"
 Expand-Archive "$work\vgmstream.zip" "$work\vgmstream" -Force
 $source = "$work\vgmstream\vgmstream-r2168"
-cmake -S $source -B "$work\vgmstream-build" -G "Visual Studio 17 2022" -A x64 `
+cmake -S $source -B "$work\vgmstream-build" -A x64 `
     -DBUILD_CLI=OFF -DBUILD_FB2K=OFF -DBUILD_WINAMP=OFF -DBUILD_XMPLAY=OFF `
     -DBUILD_SHARED_LIBS=ON -DUSE_FFMPEG=ON "-DFFMPEG_PATH=$source\ext_libs"
 if ($LASTEXITCODE -ne 0) { Write-Error "FAIL: vgmstream didn't configure" }

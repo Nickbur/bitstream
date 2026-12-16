@@ -73,20 +73,44 @@ cmake --install "$WORK/gme-build"
 cp "$WORK/libgme-0.6.6/license.txt" "$NATIVE/gme/LICENSE.txt"
 cp "$WORK/libgme-0.6.6/gme/ext/LICENSE" "$NATIVE/gme/LICENSE.emu2413.txt"
 
-# vgmstream r2168 as a dylib, on the LGPL FFmpeg in native/ffmpeg, found
-# through pkg-config. FFMPEG_PATH must stay unset: with it vgmstream's CMake
-# builds an FFmpeg of its own with --enable-gpl. CELT has no Homebrew
-# formula, so FSB files in CELT don't play on macOS.
+# vgmstream r2168 as a dylib, on the LGPL FFmpeg in native/ffmpeg.
+# FFMPEG_PATH must stay unset: with it vgmstream's CMake builds an FFmpeg of
+# its own with --enable-gpl, and it does the same when it finds no FFmpeg.
+# Its FindFFmpeg asks pkg-config but then looks for the headers and
+# libraries under PC_LIB<NAME>_* while pkg-config sets PC_<NAME>_*, so the
+# hints are empty: CMAKE_PREFIX_PATH points it at native/ffmpeg, and the
+# check after configuring stops the build if it took anything else. CELT has
+# no Homebrew formula, so FSB files in CELT don't play on macOS.
 fetch "https://github.com/vgmstream/vgmstream/archive/refs/tags/r2168.zip" \
     "$WORK/vgmstream.zip" "a21c2936029b605d919688b80179c21d24e22a5c519a6e6246067063de546380"
 unzip -q "$WORK/vgmstream.zip" -d "$WORK"
 rm -rf "$NATIVE/vgmstream"
+# vgmstream links its library with -Wl,--exclude-libs,ALL for any compiler
+# whose name matches "GNU|Clang", AppleClang too, and Apple's linker has no
+# such option. This file runs after vgmstream's CMakeLists and takes the
+# option off again, so vgmstream's source stays as it is.
+cat >"$WORK/vgmstream-macos.cmake" <<'EOF'
+function(bitstream_drop_exclude_libs)
+    if(TARGET libvgmstream_shared)
+        get_target_property(options libvgmstream_shared LINK_OPTIONS)
+        list(REMOVE_ITEM options "-Wl,--exclude-libs,ALL")
+        set_target_properties(libvgmstream_shared PROPERTIES LINK_OPTIONS "${options}")
+    endif()
+endfunction()
+cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL bitstream_drop_exclude_libs)
+EOF
 # shellcheck disable=SC2086
+# vgmstream links its libraries by name (target_link_libraries(... mpg123 ...))
+# with no -L for them, and macOS's ld doesn't search /opt/homebrew/lib on its
+# own: the Homebrew prefix is passed as a library search path.
 PKG_CONFIG_PATH="$NATIVE/ffmpeg/lib/pkgconfig:$(brew --prefix)/lib/pkgconfig" \
     cmake -S "$WORK/vgmstream-r2168" -B "$WORK/vgmstream-build" $CMAKE_COMMON \
+    -DCMAKE_PREFIX_PATH="$NATIVE/ffmpeg" \
+    -DCMAKE_SHARED_LINKER_FLAGS="-L$(brew --prefix)/lib" \
+    -DCMAKE_PROJECT_INCLUDE="$WORK/vgmstream-macos.cmake" \
     -DBUILD_CLI=OFF -DBUILD_V123=OFF -DBUILD_AUDACIOUS=OFF -DBUILD_SHARED_LIBS=ON -DUSE_CELT=OFF
-if grep -q 'FFMPEG_COMPILE' "$WORK/vgmstream-build/CMakeCache.txt"; then
-    echo "FAIL: vgmstream would build its own FFmpeg with GPL parts" >&2
+if ! grep -qF "AVCODEC_LIBRARIES:FILEPATH=$NATIVE/ffmpeg/lib/" "$WORK/vgmstream-build/CMakeCache.txt"; then
+    echo "FAIL: vgmstream didn't take the FFmpeg in native/ffmpeg and would build its own with GPL parts" >&2
     exit 1
 fi
 cmake --build "$WORK/vgmstream-build" --parallel "$JOBS" --target libvgmstream_shared

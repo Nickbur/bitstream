@@ -105,7 +105,7 @@ publishes.
 ### macOS
 
 Homebrew's `ffmpeg` has GPL parts, so both folders are built from FFmpeg's
-source by a script (not run on a Mac yet):
+source by a script:
 
 ```bash
 brew install llvm@21 pkg-config nasm lame opus libvorbis
@@ -162,7 +162,7 @@ Bitstream's own FFmpeg without clashing.
 ### macOS
 
 A script builds Game_Music_Emu, vgmstream and FluidSynth from source and takes
-libopenmpt from Homebrew (not run on a Mac yet). Homebrew's `fluid-synth`
+libopenmpt from Homebrew. Homebrew's `fluid-synth`
 links readline, which is GPL, and its `game-music-emu` doesn't say which
 YM2612 core it has, so neither is used. vgmstream builds on the FFmpeg in
 `native/ffmpeg`, so that comes first:
