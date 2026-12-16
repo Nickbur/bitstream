@@ -857,8 +857,14 @@ fn a_device_switch_after_the_decoder_reached_the_end_keeps_the_tail() {
     engine.load(track(&wav, 0., None, 1), true);
     let events = wait_for(&engine, |events, _| !events.is_empty());
     assert!(matches!(events[..], [Event::Loaded(_)]), "{events:?}");
-    // The buffer holds 0.25 s: by 0.45 s everything is decoded.
-    std::thread::sleep(Duration::from_millis(450));
+    // The buffer holds 0.25 s: wait until the track sits at 0.45 s, with
+    // everything decoded and the tail in the buffer. The position, not a
+    // sleep: on a loaded machine the Loaded event can arrive late while
+    // the sound already plays.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine.position() < 0.45 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let before = engine.position();
     engine.set_device(devices::list().first().map(|device| device.id.clone()));
     let events = wait_for(&engine, |events, _| events.contains(&Event::Finished));
