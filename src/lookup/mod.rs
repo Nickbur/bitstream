@@ -1,15 +1,20 @@
 //! Looking a track up online, only when the user clicks Find info (spec
 //! 6.1, BS44): the track is recognised by its sound (AcoustID) and searched
 //! by its artist and title (MusicBrainz, the open music database), and what
-//! is known comes back as candidates to choose from. This and the update
-//! check are the only requests besides radio.
+//! is known comes back as candidates to choose from, with the cover of the
+//! one chosen (the Cover Art Archive). This and the update check are the
+//! only requests besides radio.
 //!
 //! What leaves the computer: the sound's fingerprint and the track's length
-//! go to AcoustID; the artist and title go to MusicBrainz.
+//! go to AcoustID; the artist and title, and the recordings AcoustID named,
+//! go to MusicBrainz; the id of the release found goes to the Cover Art
+//! Archive, which sends the request on to archive.org.
 
 pub mod acoustid;
 pub mod batch;
+pub mod covers;
 pub mod fingerprint;
+mod http;
 pub mod musicbrainz;
 
 use musicbrainz::{Candidate, Client, Query, Source};

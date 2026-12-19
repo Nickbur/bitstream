@@ -9,6 +9,7 @@ use crate::playlist::scan::{self, Progress};
 use crate::playlist::{
     Added, Advance, CopyText, Deletion, Entry, Location, Playlist, SortKey, listfile, store,
 };
+use crate::window_frame::Opening;
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
@@ -807,12 +808,11 @@ impl Player {
         }
         let player = cx.entity();
         let display = window.display(cx).map(|display| display.id());
+        let size = super::tag_window::window_size(self.settings.scale);
+        let opening = Opening::centered(display, size, cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(
-                display,
-                super::tag_window::window_size(self.settings.scale),
-                cx,
-            )),
+            window_bounds: Some(opening.bounds),
+            display_id: opening.display,
             titlebar: Some(TitlebarOptions {
                 title: Some(format!("{} File info", crate::config::PRODUCT_NAME).into()),
                 appears_transparent: true,

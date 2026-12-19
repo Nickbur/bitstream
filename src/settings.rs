@@ -121,6 +121,8 @@ pub struct Settings {
     /// The window's top-left corner on the screen, in logical pixels; none
     /// until the window has been moved (spec 2).
     pub window_position: Option<(f32, f32)>,
+    /// The monitor it is on.
+    pub window_monitor: Option<u64>,
     /// Keyboard: the global hotkeys the user set (spec 7, BS29).
     pub hotkeys: crate::hotkeys::Bindings,
     /// The player's own volume, 0..1, apart from the system's (spec 3).
@@ -163,6 +165,7 @@ impl Default for Settings {
             replay_gain: ReplayGain::Track,
             resume: true,
             window_position: None,
+            window_monitor: None,
             hotkeys: crate::hotkeys::Bindings::default(),
             volume: 0.8,
             balance: 0.,
@@ -384,6 +387,7 @@ mod tests {
             replay_gain: ReplayGain::Album,
             resume: false,
             window_position: Some((-1720., 312.5)),
+            window_monitor: Some(u64::MAX),
             ..Settings::default()
         };
         settings.save(&path).unwrap();

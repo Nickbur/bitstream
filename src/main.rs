@@ -42,6 +42,7 @@ mod tray;
 mod ui;
 mod update;
 mod vis;
+mod window_frame;
 
 use anyhow::Result;
 use gpui_kit::*;
@@ -60,6 +61,7 @@ use tray_icon::TrayIconEvent;
 use tray_icon::menu::MenuEvent;
 use ui::card::{self, Card, CardText};
 use ui::{Player, platform, theme};
+use window_frame::{Frame, Opening};
 
 /// How long `--quit` waits.
 const QUIT_WAIT: Duration = Duration::from_secs(20);
@@ -241,24 +243,19 @@ fn area(bounds: Bounds<Pixels>) -> placement::Rect {
     )
 }
 
-/// Where the window opens (spec 2): where it was left when a screen still
-/// shows it, centred otherwise.
-fn window_bounds(settings: &Settings, cx: &App) -> WindowBounds {
+/// Where the window opens (spec 2): where it was left, on the same monitor,
+/// or in the middle of the primary one.
+fn opening(settings: &Settings, cx: &App) -> Opening {
     let size = ui::window_size(settings);
-    let screens: Vec<placement::Rect> = cx
-        .displays()
-        .iter()
-        .map(|display| area(display.visible_bounds()))
-        .collect();
-    let size_units = (
-        f64::from(f32::from(size.width)),
-        f64::from(f32::from(size.height)),
-    );
-    settings
-        .window_position
-        .and_then(|(x, y)| placement::restore((f64::from(x), f64::from(y)), size_units, &screens))
-        .map(|(x, y)| WindowBounds::Windowed(Bounds::new(point(px(x as f32), px(y as f32)), size)))
-        .unwrap_or_else(|| WindowBounds::centered(None, size, cx))
+    let left = settings.window_position.map(|(x, y)| Frame {
+        x,
+        y,
+        width: size.width.into(),
+        height: size.height.into(),
+        monitor: settings.window_monitor,
+        ..Frame::default()
+    });
+    Opening::new(left, size, cx)
 }
 
 /// Open the track-change card by the tray (spec 2, BS9).
@@ -472,8 +469,10 @@ fn main() -> Result<()> {
         }
         let always_on_top = settings.always_on_top;
 
+        let opening = opening(&settings, cx);
         let options = WindowOptions {
-            window_bounds: Some(window_bounds(&settings, cx)),
+            window_bounds: Some(opening.bounds),
+            display_id: opening.display,
             // The title strip is drawn by the player (spec BS5); the title
             // still names the window to the taskbar and the Window menu.
             titlebar: Some(TitlebarOptions {
@@ -762,7 +761,7 @@ async fn show_card(
 mod tests {
     use super::{
         LOG_ROTATE_BYTES, Open, Playback, Request, Requests, RotatingLog, Settings, card_time,
-        open_card, take_requests, wait_for_exit, window_bounds,
+        open_card, opening, take_requests, wait_for_exit,
     };
     use std::io::Write;
     use std::path::PathBuf;
@@ -869,7 +868,7 @@ mod tests {
                 window_position: Some((120., 80.)),
                 ..Settings::default()
             };
-            let WindowBounds::Windowed(placed) = window_bounds(&left, cx) else {
+            let WindowBounds::Windowed(placed) = opening(&left, cx).bounds else {
                 panic!("a window, not a maximized one");
             };
             assert_eq!(f32::from(placed.origin.x), 120.);
@@ -879,7 +878,7 @@ mod tests {
                 ..Settings::default()
             };
             assert!(matches!(
-                window_bounds(&lost, cx),
+                opening(&lost, cx).bounds,
                 WindowBounds::Windowed(bounds) if f32::from(bounds.origin.x) >= 0.
             ));
         });

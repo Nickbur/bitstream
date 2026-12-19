@@ -14,6 +14,7 @@ use crate::instance::Open;
 use crate::playlist::{Advance, Location};
 use crate::resume::{self, Resume};
 use crate::system_media::{NowPlaying, State};
+use crate::window_frame::{Frame, Opening};
 use gpui_kit::*;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -197,12 +198,11 @@ impl Player {
         self.settings_window = None;
         let player = cx.entity();
         let display = window.display(cx).map(|display| display.id());
+        let size = settings_window::window_size(self.settings.scale);
+        let opening = Opening::centered(display, size, cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(
-                display,
-                settings_window::window_size(self.settings.scale),
-                cx,
-            )),
+            window_bounds: Some(opening.bounds),
+            display_id: opening.display,
             titlebar: Some(TitlebarOptions {
                 title: Some(format!("{} Settings", crate::config::PRODUCT_NAME).into()),
                 appears_transparent: true,
@@ -311,11 +311,13 @@ impl Player {
 
     /// The window moved (spec 2): its position is saved once it rests. A
     /// minimized window keeps the place it will come back to.
-    pub(crate) fn window_moved(&mut self, window: &Window) {
-        let origin = window.window_bounds().get_bounds().origin;
-        let position = (f32::from(origin.x), f32::from(origin.y));
-        if self.settings.window_position != Some(position) {
-            self.settings.window_position = Some(position);
+    pub(crate) fn window_moved(&mut self, window: &Window, cx: &App) {
+        let Some(frame) = Frame::of(window, cx) else {
+            return;
+        };
+        let place = (Some((frame.x, frame.y)), frame.monitor);
+        if (self.settings.window_position, self.settings.window_monitor) != place {
+            (self.settings.window_position, self.settings.window_monitor) = place;
             self.moved = Some(Instant::now());
         }
     }

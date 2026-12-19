@@ -1,12 +1,14 @@
 //! Find info for many tracks as one table (spec 6.1, BS45): each track is
 //! searched on MusicBrainz in turn, its best match shown in a row with
-//! whether it is sure, and what is ticked is written by Save ticked.
+//! its release's cover and whether it is sure, and what is ticked is written
+//! by Save ticked.
 //!
-//! A ticked row always fills the fields its track has empty. A field that
-//! has a different value is replaced only when "Also replace fields that
-//! already have a value" is on, which is BS45's rule for one track (found
+//! A ticked row always fills the fields its track has empty, and its cover
+//! when it has none. A different value or cover is replaced only when the
+//! switch over the table is on, which is BS45's rule for one track (found
 //! value offered, taken when ticked) turned into one switch for many.
 
+use super::found_cover::FoundCover;
 use super::{PathBuf, TagWindow, Target, found_fields, same_value};
 use crate::lookup::Note;
 use crate::lookup::batch::{self, Job, Outcome};
@@ -32,6 +34,9 @@ pub(in crate::ui) static LAST_CANCEL: std::sync::Mutex<Option<Arc<AtomicBool>>> 
 /// how it went.
 type Written = (u64, PathBuf, String, Edit, Result<(), tags::Error>);
 
+/// The side of a row's cover.
+const COVER_CELL: f32 = 24.;
+
 /// How a track's search came out.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum RowState {
@@ -51,6 +56,8 @@ pub(super) struct TableRow {
     pub state: RowState,
     pub candidates: Vec<Candidate>,
     pub chosen: usize,
+    /// The cover of the chosen match's release.
+    pub cover: FoundCover,
     pub ticked: bool,
     /// The other candidates are shown under the row.
     pub open: bool,
@@ -71,7 +78,7 @@ pub(super) struct Batch {
     pub note: Option<Note>,
     pub running: bool,
     cancel: Arc<AtomicBool>,
-    /// Also replace fields that already have a different value.
+    /// Also replace values and covers that differ from the found ones.
     pub replace_existing: bool,
 }
 
@@ -105,10 +112,29 @@ impl Batch {
             "Found {found} of {} tracks, {sure} of them sure",
             self.rows.len()
         );
-        match self.note {
-            Some(note) => format!("{line}. {}", note.text()),
-            None => line,
-        }
+        let covers =
+            |told: fn(&FoundCover) -> bool| self.rows.iter().filter(|row| told(&row.cover)).count();
+        let loading = match covers(FoundCover::is_wanted) {
+            0 => None,
+            left => Some(format!("Loading covers, {left} left")),
+        };
+        let failed = match covers(FoundCover::is_failed) {
+            0 => None,
+            1 => Some("1 cover couldn't be loaded".to_string()),
+            many => Some(format!("{many} covers couldn't be loaded")),
+        };
+        let note = self.note.map(|note| note.text().to_string());
+        std::iter::once(line)
+            .chain(loading)
+            .chain(failed)
+            .chain(note)
+            .collect::<Vec<_>>()
+            .join(". ")
+    }
+
+    /// The search or the covers are still on their way.
+    fn is_busy(&self) -> bool {
+        self.running || self.rows.iter().any(|row| row.cover.is_wanted())
     }
 }
 
@@ -157,6 +183,7 @@ impl TagWindow {
                     state: RowState::Waiting,
                     candidates: Vec::new(),
                     chosen: 0,
+                    cover: FoundCover::Unasked,
                     ticked: false,
                     open: false,
                     query: musicbrainz::query_from(
@@ -187,13 +214,17 @@ impl TagWindow {
         self.run_rows((0..todo).collect(), window, cx);
     }
 
-    /// Search again the rows that failed to reach MusicBrainz, and only them.
+    /// Search again the rows that failed to reach MusicBrainz, load again the
+    /// covers that failed, and only them.
     pub(super) fn retry_failed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(batch) = &self.batch else {
+        let Some(batch) = &mut self.batch else {
             return;
         };
-        if batch.running {
+        if batch.is_busy() {
             return;
+        }
+        for row in &mut batch.rows {
+            row.cover.retry();
         }
         let failed: Vec<usize> = batch
             .rows
@@ -202,10 +233,11 @@ impl TagWindow {
             .filter(|(_, row)| matches!(row.state, RowState::Failed(_)))
             .map(|(index, _)| index)
             .collect();
-        if failed.is_empty() {
-            return;
+        self.load_covers(cx);
+        if !failed.is_empty() {
+            self.run_rows(failed, window, cx);
         }
-        self.run_rows(failed, window, cx);
+        cx.notify();
     }
 
     /// Search the rows at `indices`, one after another: each answer fills its
@@ -225,6 +257,7 @@ impl TagWindow {
             let row = &mut batch.rows[index];
             row.state = RowState::Waiting;
             row.ticked = false;
+            row.cover = FoundCover::Unasked;
         }
         let cancel = Arc::new(AtomicBool::new(false));
         #[cfg(test)]
@@ -275,6 +308,7 @@ impl TagWindow {
                             batch.busy = false;
                             batch.listening = false;
                         }
+                        this.load_covers(cx);
                         cx.notify();
                     });
                 }
@@ -293,6 +327,10 @@ impl TagWindow {
     }
 
     fn table_answer(&mut self, index: usize, outcome: Outcome) {
+        let cover = match &outcome {
+            Outcome::Found(candidates) => self.cover_of(&candidates[0]),
+            _ => FoundCover::Unasked,
+        };
         let Some(batch) = self.batch.as_mut() else {
             return;
         };
@@ -324,12 +362,16 @@ impl TagWindow {
         batch.busy = false;
         batch.listening = false;
         batch.done += 1;
+        let cancelled = batch.cancel.load(Ordering::Acquire);
         match outcome {
             Outcome::Found(candidates) => {
                 // Sure matches come ticked; unsure ones wait for the user.
                 row.ticked = candidates[0].sure;
                 row.candidates = candidates;
                 row.state = RowState::Found;
+                if !(cancelled && cover.is_wanted()) {
+                    row.cover = cover;
+                }
             }
             Outcome::NothingFound => row.state = RowState::NothingFound,
             Outcome::NothingToAsk => row.state = RowState::NothingToAsk,
@@ -339,9 +381,12 @@ impl TagWindow {
     }
 
     /// Cancel: what was found so far stays in the table.
-    pub(super) fn cancel_batch(&mut self, cx: &mut Context<Self>) {
-        if let Some(batch) = &self.batch {
+    pub(in crate::ui) fn cancel_batch(&mut self, cx: &mut Context<Self>) {
+        if let Some(batch) = &mut self.batch {
             batch.cancel.store(true, Ordering::Release);
+            for row in batch.rows.iter_mut().filter(|row| row.cover.is_wanted()) {
+                row.cover = FoundCover::Unasked;
+            }
         }
         cx.notify();
     }
@@ -379,16 +424,24 @@ impl TagWindow {
 
     /// Another candidate of a row becomes its match and is ticked.
     pub(super) fn pick_for_row(&mut self, row: usize, candidate: usize, cx: &mut Context<Self>) {
+        let picked = self
+            .batch
+            .as_ref()
+            .and_then(|batch| batch.rows.get(row)?.candidates.get(candidate));
+        let Some(cover) = picked.map(|picked| self.cover_of(picked)) else {
+            return;
+        };
         if let Some(row) = self
             .batch
             .as_mut()
             .and_then(|batch| batch.rows.get_mut(row))
-            .filter(|row| candidate < row.candidates.len())
         {
             row.chosen = candidate;
+            row.cover = cover;
             row.ticked = true;
             row.open = false;
         }
+        self.load_covers(cx);
         cx.notify();
     }
 
@@ -416,7 +469,7 @@ impl TagWindow {
         let Some(batch) = self.batch.as_ref() else {
             return;
         };
-        if self.saving || batch.running {
+        if self.saving || batch.is_busy() {
             return;
         }
         let jobs: Vec<(u64, PathBuf, String, Edit)> = batch
@@ -425,11 +478,16 @@ impl TagWindow {
             .filter(|row| row.ticked && row.state == RowState::Found)
             .filter_map(|row| {
                 let target: &Target = self.targets.iter().find(|t| t.id == row.id)?;
-                let edit = edit_for(
-                    &row.candidates[row.chosen],
-                    &target.fields,
-                    batch.replace_existing,
-                );
+                let edit = Edit {
+                    cover: row
+                        .cover
+                        .change_for(target.fields.cover.as_ref(), batch.replace_existing),
+                    ..edit_for(
+                        &row.candidates[row.chosen],
+                        &target.fields,
+                        batch.replace_existing,
+                    )
+                };
                 (edit != Edit::default())
                     .then(|| (row.id, row.path.clone(), target.file_name(), edit))
             })
@@ -509,7 +567,7 @@ impl TagWindow {
             let view = view.clone();
             Checkbox::new("tags-replace-existing")
                 .checked(batch.replace_existing)
-                .label("Also replace fields that already have a value")
+                .label("Also replace values and covers the tracks already have")
                 .on_click(move |on: &bool, _, app| {
                     let on = *on;
                     let _ = view.update(app, |this, cx| this.set_replace_existing(on, cx));
@@ -592,6 +650,18 @@ impl TagWindow {
         } else {
             div().w(u(18.)).into_any_element()
         };
+        let cell = div().flex_none().size(u(COVER_CELL));
+        let cover = match &row.cover {
+            FoundCover::Ready {
+                small: Some(small), ..
+            } => cell.child(
+                img(small.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            ),
+            FoundCover::Wanted(_) => cell.bg(hsla(HOVER)),
+            _ => cell,
+        };
         let line = div()
             .id(("tags-row", index))
             .flex()
@@ -617,6 +687,7 @@ impl TagWindow {
                     .text_color(hsla(color))
                     .child(found),
             )
+            .child(cover)
             .child(
                 div()
                     .flex_none()
@@ -657,9 +728,9 @@ impl TagWindow {
     /// The buttons at the bottom while the table shows.
     pub(super) fn table_buttons(&self, scale: f32, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let _ = scale;
-        let running = self.batch.as_ref().is_some_and(|batch| batch.running);
+        let busy = self.batch.as_ref().is_some_and(Batch::is_busy);
         let mut buttons = Vec::new();
-        if running {
+        if busy {
             buttons.push(
                 Button::new("tags-cancel")
                     .label("Cancel")
@@ -672,9 +743,9 @@ impl TagWindow {
             batch
                 .rows
                 .iter()
-                .any(|row| matches!(row.state, RowState::Failed(_)))
+                .any(|row| matches!(row.state, RowState::Failed(_)) || row.cover.is_failed())
         });
-        if any_failed && !running {
+        if any_failed && !busy {
             buttons.push(
                 Button::new("tags-retry-failed")
                     .label("Search failed rows again")
@@ -695,7 +766,7 @@ impl TagWindow {
                 .label("Save ticked")
                 .small()
                 .primary()
-                .disabled(running || self.saving || self.ticked_rows() == 0)
+                .disabled(busy || self.saving || self.ticked_rows() == 0)
                 .on_click(cx.listener(|this, _, window, cx| this.save_ticked(window, cx)))
                 .into_any_element(),
         );
@@ -733,7 +804,19 @@ impl TagWindow {
     }
 
     pub(in crate::ui) fn table_running(&self) -> bool {
-        self.batch.as_ref().is_some_and(|batch| batch.running)
+        self.batch.as_ref().is_some_and(Batch::is_busy)
+    }
+
+    pub(in crate::ui) fn table_covers(&self) -> Vec<&'static str> {
+        let rows = self.batch.iter().flat_map(|batch| &batch.rows);
+        rows.map(|row| match row.cover {
+            FoundCover::Unasked => "unasked",
+            FoundCover::Wanted(_) => "loading",
+            FoundCover::Ready { .. } => "ready",
+            FoundCover::Missing => "missing",
+            FoundCover::Failed { .. } => "failed",
+        })
+        .collect()
     }
 
     pub(in crate::ui) fn tick_row(&mut self, row: usize, on: bool, cx: &mut Context<Self>) {
@@ -788,7 +871,7 @@ impl TagWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{Batch, RowState, TableRow, edit_for};
+    use super::{Batch, FoundCover, RowState, TableRow, edit_for};
     use crate::lookup::musicbrainz::{Candidate, Release};
     use crate::tags::{Change, Fields};
 
@@ -854,6 +937,7 @@ mod tests {
                 ..candidate()
             }],
             chosen: 0,
+            cover: FoundCover::Unasked,
             ticked: false,
             open: false,
             query: None,

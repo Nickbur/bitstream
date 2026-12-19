@@ -237,8 +237,12 @@ impl Player {
             async {}
         })
         .detach();
-        cx.observe_window_bounds(window, |this: &mut Player, window, _| {
-            this.window_moved(window)
+        cx.observe_window_bounds(window, |this: &mut Player, window, cx| {
+            this.window_moved(window, cx)
+        })
+        .detach();
+        cx.observe_window_display(window, |this: &mut Player, window, cx| {
+            this.window_moved(window, cx)
         })
         .detach();
 
@@ -355,6 +359,7 @@ impl Player {
             lookup_client: None,
             lookup_pacing: None,
             lookup_sound: None,
+            lookup_covers: None,
             seek_hold: None,
             reveal: crate::reveal::show,
             write_tags: crate::tags::write,

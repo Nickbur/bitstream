@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 const COVER_SIDE: u32 = 1000;
 /// Marks the temporary copy a write goes through.
 const TEMP_MARK: &str = ".bitstream-tags";
+/// The longest side of a cover shown in a list.
+const SMALL_SIDE: u32 = 256;
 /// JPEG quality of a stored cover.
 const COVER_QUALITY: u8 = 85;
 
@@ -374,12 +376,21 @@ pub fn write_many(paths: &[PathBuf], edit: &Edit, writer: Writer) -> Vec<Result<
 /// A picture ready to store (spec 6.1, BS45): a JPEG, scaled down to fit
 /// 1000 x 1000 and never up, from a JPEG or a PNG.
 pub fn normalize_cover(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    jpeg_within(bytes, COVER_SIDE)
+}
+
+/// A cover small enough for a list of many.
+pub fn small_cover(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    jpeg_within(bytes, SMALL_SIDE)
+}
+
+fn jpeg_within(bytes: &[u8], side: u32) -> Result<Vec<u8>, Error> {
     use image::codecs::jpeg::JpegEncoder;
     use image::imageops::FilterType;
     let cover = |why: image::ImageError| Error::Cover(why.to_string());
     let mut picture = image::load_from_memory(bytes).map_err(cover)?;
-    if picture.width() > COVER_SIDE || picture.height() > COVER_SIDE {
-        picture = picture.resize(COVER_SIDE, COVER_SIDE, FilterType::Lanczos3);
+    if picture.width() > side || picture.height() > side {
+        picture = picture.resize(side, side, FilterType::Lanczos3);
     }
     // JPEG has no transparency.
     let picture = picture.to_rgb8();

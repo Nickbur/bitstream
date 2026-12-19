@@ -1,7 +1,6 @@
 //! Where windows go on the screens (spec 2): the window snapping to the
-//! screen and taskbar edges while it is dragged, a remembered position coming
-//! back onto a screen that still exists, and the track-change card next to
-//! the tray. Plain geometry in one coordinate space with y growing down; the
+//! screen and taskbar edges while it is dragged, and the track-change card next
+//! to the tray. Plain geometry in one coordinate space with y growing down; the
 //! platform code converts its own rectangles into it.
 
 /// A rectangle by its edges.
@@ -30,13 +29,6 @@ impl Rect {
             right: self.right + dx,
             bottom: self.bottom + dy,
         }
-    }
-
-    /// The area the two rectangles share; 0 when they don't meet.
-    fn overlap(&self, other: &Rect) -> f64 {
-        let width = self.right.min(other.right) - self.left.max(other.left);
-        let height = self.bottom.min(other.bottom) - self.top.max(other.top);
-        width.max(0.) * height.max(0.)
     }
 }
 
@@ -137,28 +129,6 @@ pub fn snap_shown(window: Rect, margins: Margins, areas: &[Rect], distance: f64)
     };
     let snapped = snap(shown, areas, distance);
     window.moved(snapped.left - shown.left, snapped.top - shown.top)
-}
-
-/// Where a remembered window opens (spec 2): where it was, when at least
-/// half of it still shows on one screen; moved inside the screen it overlaps
-/// most when less does; none when no screen shows any of it (its monitor is
-/// gone), and the caller centres it. `screens` are the screens' work areas.
-pub fn restore(saved: (f64, f64), size: (f64, f64), screens: &[Rect]) -> Option<(f64, f64)> {
-    let window = Rect::new(saved.0, saved.1, size.0, size.1);
-    let area = size.0 * size.1;
-    let (screen, shown) = screens
-        .iter()
-        .map(|screen| (screen, window.overlap(screen)))
-        .max_by(|a, b| a.1.total_cmp(&b.1))?;
-    if shown <= 0. {
-        return None;
-    }
-    if shown * 2. >= area {
-        return Some(saved);
-    }
-    let x = saved.0.min(screen.right - size.0).max(screen.left);
-    let y = saved.1.min(screen.bottom - size.1).max(screen.top);
-    Some((x, y))
 }
 
 /// The side of its screen the taskbar takes: where the work area stops
@@ -328,36 +298,6 @@ mod tests {
             snap(window, &[narrow], SNAP_DISTANCE).right,
             453.,
             "1 beats 2"
-        );
-    }
-
-    #[test]
-    fn a_window_on_its_screen_opens_where_it_was() {
-        assert_eq!(
-            restore((100., 200.), (450., 426.), &[WORK]),
-            Some((100., 200.))
-        );
-        assert_eq!(
-            restore((1700., 900.), (450., 186.), &[WORK]),
-            Some((1470., 854.)),
-            "mostly off the screen: moved inside"
-        );
-        assert_eq!(
-            restore((1600., 100.), (450., 186.), &[WORK]),
-            Some((1600., 100.)),
-            "two thirds showing is enough"
-        );
-    }
-
-    #[test]
-    fn a_window_on_a_screen_that_is_gone_is_centred() {
-        assert_eq!(restore((-1720., 300.), (450., 186.), &[WORK]), None);
-        assert_eq!(restore((100., 100.), (450., 186.), &[]), None);
-        let left = Rect::new(-1280., 0., 1280., 1024.);
-        assert_eq!(
-            restore((-1720., 300.), (450., 186.), &[WORK, left]),
-            Some((-1280., 300.)),
-            "the screen it overlaps takes it"
         );
     }
 

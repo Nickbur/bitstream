@@ -11,6 +11,7 @@ use super::settings_window::settings_scale;
 use super::theme::{ACCENT, DANGER, HOVER, MUTED, SELECTED, STRIP, hsla};
 use super::title_bar::strip_button;
 use crate::format;
+use crate::lookup::covers;
 use crate::lookup::musicbrainz::{self, Candidate};
 use crate::lookup::{self, Found, Hooks, Sound, Stage, TextSearch};
 use crate::media::TrackMeta;
@@ -25,6 +26,9 @@ use gpui_kit::*;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use found_cover::Covers;
+
+mod found_cover;
 pub(super) mod lookup_table;
 
 /// The window's size at 100%, in design units. Tall enough for every field
@@ -627,6 +631,8 @@ pub struct TagWindow {
     batch: Option<lookup_table::Batch>,
     /// The cover change typed in: Save writes it.
     cover_change: CoverChange,
+    /// The covers Find info loads.
+    covers: Covers,
     /// The picture the cover area drew last, by its bytes.
     cover_drawn: Option<(Vec<u8>, Option<Arc<Image>>)>,
     pub(super) pick_image: PickImage,
@@ -676,17 +682,21 @@ impl TagWindow {
                 }
             })
             .collect();
-        let (made, pacing, made_sound) = {
+        let (made, pacing, made_sound, made_covers) = {
             let player = player.read(cx);
             (
                 player.lookup_client.clone(),
                 player.lookup_pacing.clone(),
                 player.lookup_sound.clone(),
+                player.lookup_covers.clone(),
             )
         };
-        // The real recognition only outside tests: a test that wants it puts
-        // its own in, so no test listens to a file or asks the network.
-        let sound = made_sound.or_else(|| (made.is_none() && !cfg!(test)).then(Sound::real));
+        // The real recognition and covers only outside tests: a test that
+        // wants them puts its own in, so no test listens to a file or asks the
+        // network.
+        let real = made.is_none() && !cfg!(test);
+        let sound = made_sound.or_else(|| real.then(Sound::real));
+        let covers = made_covers.or_else(|| real.then(covers::real));
         let client: Arc<dyn musicbrainz::Client> = match made {
             Some(client) => client,
             None => match musicbrainz::Http::new() {
@@ -711,6 +721,7 @@ impl TagWindow {
             sound,
             batch: None,
             cover_change: CoverChange::Keep,
+            covers: Covers::new(covers),
             cover_drawn: None,
             pick_image: pick_image_file,
             targets: Vec::new(),
@@ -771,6 +782,7 @@ impl TagWindow {
             slot.touched = false;
         }
         self.cover_change = CoverChange::Keep;
+        self.covers.let_go();
         self.changed.clear();
         cx.notify();
     }
@@ -994,7 +1006,7 @@ impl TagWindow {
                 ticked: false,
             })
             .collect();
-        cx.notify();
+        self.pick_cover(&candidate, cx);
     }
 
     /// A tick on a found value that differs: the box takes it; unticked, the
@@ -1030,12 +1042,18 @@ impl TagWindow {
         for index in 0..self.offers.len() {
             self.set_offer(index, true, window, cx);
         }
+        self.use_found_cover(true, cx);
     }
 
     /// The cover the area shows: the typed-in change, else what the tracks
     /// have, when they agree.
     fn cover_view(&self) -> CoverView {
-        match &self.cover_change {
+        self.cover_view_after(&self.cover_change)
+    }
+
+    /// The cover the area would show after `change`.
+    fn cover_view_after(&self, change: &CoverChange) -> CoverView {
+        match change {
             CoverChange::Replace(bytes) => return CoverView::One(bytes.clone()),
             CoverChange::Remove => return CoverView::None,
             CoverChange::Keep => {}
@@ -1079,6 +1097,7 @@ impl TagWindow {
         match made {
             Ok(jpeg) => {
                 self.cover_change = CoverChange::Replace(jpeg);
+                self.covers.let_go();
                 self.notice = None;
             }
             Err(why) => self.notice = Some(why),
@@ -1120,6 +1139,7 @@ impl TagWindow {
     pub(super) fn remove_cover(&mut self, cx: &mut Context<Self>) {
         if self.editable().next().is_some() {
             self.cover_change = CoverChange::Remove;
+            self.covers.let_go();
             cx.notify();
         }
     }
@@ -1311,6 +1331,7 @@ impl TagWindow {
             }
         }
         self.cover_change = CoverChange::Keep;
+        self.covers.let_go();
         cx.notify();
     }
 
@@ -1538,6 +1559,7 @@ impl TagWindow {
             ),
             CoverView::None => None,
         };
+        let beside = self.found_cover_view(scale, cx);
         let can_paste = editable && clipboard_image(cx).is_some();
         let can_remove = editable && view != CoverView::None;
         div()
@@ -1558,7 +1580,9 @@ impl TagWindow {
                     .h(u(COVER_SIDE))
                     .flex()
                     .items_center()
-                    .children(picture),
+                    .gap(u(12.))
+                    .children(picture)
+                    .children(beside),
             )
             .child(
                 div()
@@ -1657,16 +1681,18 @@ impl TagWindow {
                     .text_color(hsla(MUTED))
                     .child(note)
             }))
-            .children((!self.offers.is_empty()).then(|| {
-                div().flex_none().pt(u(4.)).child(
-                    Button::new("tags-use-all")
-                        .label("Use all found values")
-                        .xsmall()
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.use_all_found(window, cx)),
-                        ),
-                )
-            }))
+            .children(
+                (!self.offers.is_empty() || self.is_cover_offered()).then(|| {
+                    div().flex_none().pt(u(4.)).child(
+                        Button::new("tags-use-all")
+                            .label("Use all found values")
+                            .xsmall()
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.use_all_found(window, cx)),
+                            ),
+                    )
+                }),
+            )
             .into_any_element()
     }
 
