@@ -1,0 +1,20 @@
+name: Idea
+description: Something Bitstream should do, or do differently
+# unslop-allow: the name of GitHub's own label
+labels: [enhancement]
+body:
+    - type: markdown
+      attributes:
+          value: |
+              Left out on purpose: skins, a media library, a second theme and Linux.
+    - type: textarea
+      id: problem
+      attributes:
+          label: What is missing
+          description: What do you want to get done, and how do you do it today?
+      validations:
+          required: true
+    - type: textarea
+      id: idea
+      attributes:
+          label: How it could work

@@ -7,7 +7,7 @@
 //! [`Client`], so tests never touch it.
 
 use super::fingerprint::Fingerprint;
-use super::musicbrainz;
+use super::{http, musicbrainz};
 use serde::Deserialize;
 use std::fmt;
 use std::sync::Mutex;
@@ -179,15 +179,8 @@ pub struct Http {
 
 impl Http {
     pub fn new() -> Result<Http, Error> {
-        let agent = format!(
-            "Bitstream/{} ( https://burakov.net )",
-            env!("CARGO_PKG_VERSION")
-        );
-        let client = reqwest::blocking::Client::builder()
-            .user_agent(agent)
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|e| Error::Offline(e.to_string()))?;
+        let client =
+            http::client(Duration::from_secs(20)).map_err(|e| Error::Offline(e.to_string()))?;
         Ok(Http {
             client,
             last: Mutex::new(None),
@@ -213,37 +206,22 @@ impl Client for Http {
                 ("fingerprint", fingerprint.encoded.as_str()),
             ])
             .send()
-            .map_err(|e| Error::Offline(describe(&e)))?;
+            .map_err(|e| Error::Offline(http::describe(&e)))?;
         let status = response.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS
             || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
         {
-            let asked = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.trim().parse::<u64>().ok())
-                .map(Duration::from_secs);
-            return Err(Error::Busy(asked));
+            return Err(Error::Busy(http::retry_after(&response)));
         }
         // AcoustID sends its errors as JSON with a 4xx status: the body says
         // which, so it is read whatever the status.
-        let body = response.text().map_err(|e| Error::Offline(describe(&e)))?;
+        let body = response
+            .text()
+            .map_err(|e| Error::Offline(http::describe(&e)))?;
         if !status.is_success() && !body.trim_start().starts_with('{') {
             return Err(Error::Offline(format!("it answered {status}")));
         }
         Ok(body)
-    }
-}
-
-/// Why a request failed, in a few plain words.
-fn describe(error: &reqwest::Error) -> String {
-    if error.is_timeout() {
-        "it didn't answer in time".to_string()
-    } else if error.is_connect() {
-        "no connection".to_string()
-    } else {
-        error.to_string()
     }
 }
 

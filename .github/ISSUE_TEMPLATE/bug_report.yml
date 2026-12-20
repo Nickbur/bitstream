@@ -1,0 +1,53 @@
+name: Bug
+description: Something doesn't work the way it should
+labels: [bug]
+body:
+    - type: markdown
+      attributes:
+          value: |
+              Security issues don't belong here: [report them privately](https://github.com/Nickbur/bitstream/security/advisories/new).
+    - type: input
+      id: version
+      attributes:
+          label: Version
+          description: Settings, About shows it.
+          placeholder: 1.0.0
+      validations:
+          required: true
+    - type: dropdown
+      id: system
+      attributes:
+          label: System
+          options:
+              - Windows 11
+              - Windows 10
+              - macOS on Apple Silicon
+              - macOS on Intel
+      validations:
+          required: true
+    - type: textarea
+      id: what
+      attributes:
+          label: What happens
+          description: And what should happen instead?
+      validations:
+          required: true
+    - type: textarea
+      id: steps
+      attributes:
+          label: Steps
+          description: |
+              If it happens with some files only: their format, and how long they are. Don't attach music you have no right to share.
+          placeholder: |
+              1.
+              2.
+              3.
+      validations:
+          required: true
+    - type: textarea
+      id: log
+      attributes:
+          label: Log
+          description: |
+              The last lines of `%APPDATA%\burakov\Bitstream\data\bitstream.log`, on macOS `~/Library/Application Support/net.burakov.Bitstream/bitstream.log`. Look it over first: it can contain names of your files.
+          render: text

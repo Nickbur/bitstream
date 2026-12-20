@@ -9,6 +9,7 @@ use super::Player;
 use super::layout::STRIP_HEIGHT;
 use super::theme::{ACCENT, DANGER, INPUT, MUTED, STRIP, TEXT, hsla};
 use super::title_bar::strip_button;
+use super::widgets::{button, button_when, hand_over_row};
 use crate::audio::devices::{self, OutputDevice};
 use crate::hotkeys::{self, Action, Capture, Pressed, Refusal, Registry};
 use crate::settings::{ReplayGain, SCALES, TrackCard};
@@ -16,12 +17,12 @@ use crate::update::{self, Install};
 use crate::vis::{Bands, Mode, ScopeStyle, Style, VisSettings};
 use global_hotkey::hotkey::HotKey;
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::setting::{
     SettingField, SettingGroup, SettingItem, SettingPage, Settings, SettingsState,
 };
-use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::*;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -303,12 +304,12 @@ fn item_info(id: &str) -> &'static Item {
 }
 
 /// An item from [`ITEMS`], with its title, id and keywords.
-fn item<F: gpui_kit::component::setting::AnySettingField + 'static>(
+fn item<F: gpui_kit::component::setting::AnySettingField + Styled + 'static>(
     id: &str,
     field: F,
 ) -> SettingItem {
     let info = item_info(id);
-    SettingItem::new(info.title, field)
+    SettingItem::new(info.title, field.cursor_pointer())
         .id(SharedString::from(info.id))
         .keywords(info.keywords.iter().copied())
 }
@@ -973,7 +974,7 @@ impl SettingsWindow {
                 SettingField::render(move |_, _, _| {
                     let player = player.clone();
                     let local = local.clone();
-                    Button::new("reset-hotkeys")
+                    button("reset-hotkeys")
                         .label("Reset to defaults")
                         .small()
                         .on_click(move |_, _, cx| {
@@ -1044,7 +1045,7 @@ impl SettingsWindow {
             item(
                 "default-player",
                 SettingField::render(|_, _, _| {
-                    Button::new("make-default-player")
+                    button("make-default-player")
                         .label("Make default player")
                         .small()
                         .on_click(|_, _, cx| {
@@ -1156,7 +1157,7 @@ impl SettingsWindow {
                 item(
                     "source",
                     SettingField::render(|_, _, _| {
-                        Button::new("open-source")
+                        button("open-source")
                             .label("github.com/Nickbur/bitstream")
                             .small()
                             .link()
@@ -1171,7 +1172,7 @@ impl SettingsWindow {
                             .flex()
                             .gap_2()
                             .child(
-                                Button::new("open-licences")
+                                button("open-licences")
                                     .label("Rust crates")
                                     .small()
                                     .on_click(|_, _, cx| {
@@ -1179,7 +1180,7 @@ impl SettingsWindow {
                                     }),
                             )
                             .child(
-                                Button::new("open-native-licences")
+                                button("open-native-licences")
                                     .label("Native libraries")
                                     .small()
                                     .on_click(|_, _, cx| {
@@ -1195,7 +1196,7 @@ impl SettingsWindow {
                     "log",
                     SettingField::render(move |_, _, _| {
                         let log_dir = log_dir.clone();
-                        Button::new("open-log-folder")
+                        button("open-log-folder")
                             .label("Open the log folder")
                             .small()
                             .on_click(move |_, _, cx| cx.open_with_system(&log_dir))
@@ -1526,7 +1527,7 @@ fn update_controls(status: &UpdateStatus, view: &WeakEntity<SettingsWindow>) -> 
     if let UpdateStatus::Available(available) = status {
         let page = update::release_page(&available.version);
         row = row.child(
-            Button::new("update-notes")
+            button("update-notes")
                 .label("What's new")
                 .small()
                 .ghost()
@@ -1536,7 +1537,7 @@ fn update_controls(status: &UpdateStatus, view: &WeakEntity<SettingsWindow>) -> 
             let available = available.as_ref().clone();
             let view = view.clone();
             row.child(
-                Button::new("update-install")
+                button("update-install")
                     .label("Install and restart")
                     .small()
                     .primary()
@@ -1550,7 +1551,7 @@ fn update_controls(status: &UpdateStatus, view: &WeakEntity<SettingsWindow>) -> 
             // installed; the release page has every download.
             let page = update::release_page(&available.version);
             row.child(
-                Button::new("update-download")
+                button("update-download")
                     .label("Download")
                     .small()
                     .on_click(move |_, _, cx| cx.open_url(&page)),
@@ -1559,10 +1560,9 @@ fn update_controls(status: &UpdateStatus, view: &WeakEntity<SettingsWindow>) -> 
     } else {
         let view = view.clone();
         row = row.child(
-            Button::new("update-check-now")
+            button_when(!busy, "update-check-now")
                 .label("Check now")
                 .small()
-                .disabled(busy)
                 .on_click(move |_, _, cx| {
                     let _ = view.update(cx, |this, cx| this.check_for_update(cx));
                 }),
@@ -1698,7 +1698,7 @@ impl Render for SettingsWindow {
                         .state(&self.state)
                         .sidebar_width(px(SIDEBAR_WIDTH * scale))
                         .sidebar_style(&sidebar)
-                        .pages(pages),
+                        .pages(pages.map(|page| page.icon(hand_over_row()))),
                 ),
             )
     }

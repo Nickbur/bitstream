@@ -529,8 +529,8 @@ is, then every licence text). About, Third-party licences opens both.
     (cargo-packager's template with Bitstream's changes, each marked
     `Bitstream:`), about 20 MB. It installs into
     `%LOCALAPPDATA%\Programs\Bitstream` without administrator rights, asks a
-    running Bitstream to quit with `bitstream --quit` before it replaces files,
-    and runs `bitstream --register-file-types`, which registers the formats of
+    running Bitstream to quit with `bitstream --quit`, waits for its process to
+    end before it replaces files, and runs `bitstream --register-file-types`, which registers the formats of
     spec 10 and the playlist files for this user: a ProgID per type
     (`Bitstream.FLAC`) in Open with, and a Default apps page (`Software\Clients\Media\Bitstream\Capabilities`,
     named in `RegisteredApplications`) that Make default player opens. It never

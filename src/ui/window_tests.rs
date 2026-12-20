@@ -656,6 +656,94 @@ fn the_settings_window_opens_shows_every_page_and_applies_changes() {
     cx.run_until_parked();
 }
 
+/// What the pointer looks like at a point of a window: an arrow when nobody
+/// says.
+fn pointer(cx: &mut VisualTestContext, x: f32, y: f32) -> String {
+    cx.simulate_mouse_move(at(x, y), None, Modifiers::none());
+    cx.run_until_parked();
+    let id = cx.update(|window, _| window.window_handle().window_id().as_u64());
+    let state = cx.read(gpui_kit::App::debug_state);
+    let windows = state["windows"].as_array().expect("a list of windows");
+    let this = windows.iter().find(|window| window["id"] == id);
+    let style = this.expect("this window")["cursor_style"].as_str();
+    style.unwrap_or("Arrow").to_string()
+}
+
+/// Where the hand begins and ends on the way down a window.
+fn hands_down(cx: &mut VisualTestContext, x: f32) -> Vec<(f32, f32)> {
+    const STEP: f32 = 2.;
+    let height = cx.update(|window, _| f32::from(window.viewport_size().height));
+    let mut hands: Vec<(f32, f32)> = Vec::new();
+    let mut y = layout::STRIP_HEIGHT;
+    while y < height {
+        if pointer(cx, x, y) == "PointingHand" {
+            match hands.last_mut() {
+                Some((_, end)) if *end == y => *end = y + STEP,
+                _ => hands.push((y, y + STEP)),
+            }
+        }
+        y += STEP;
+    }
+    hands
+}
+
+#[test]
+fn the_pointer_is_a_hand_over_what_can_be_pressed() {
+    const HAND: &str = "PointingHand";
+    let mut window = Window::open("hand", Window::silent());
+    window.update(|player, _, cx| {
+        player.playlist.append(crate::playlist::test_entries(3));
+        player.refresh_view(cx);
+    });
+    window.draw();
+    let (top, ..) = list_place(&mut window);
+    let (play_x, play_y) = transport(1);
+    let cx = &mut window.cx;
+    assert_eq!(pointer(cx, play_x, play_y), HAND, "Play");
+    assert_eq!(pointer(cx, 60., top + 4.), HAND, "a track");
+    let strip = layout::STRIP_HEIGHT / 2.;
+    assert_eq!(pointer(cx, 10., strip), HAND, "the menu");
+    assert_eq!(pointer(cx, 200., strip), "Arrow", "the title strip");
+    assert_eq!(pointer(cx, layout::WIDTH - 10., strip), "Arrow", "close");
+
+    window.act(OpenSettings);
+    let handle = window
+        .read(|player| player.settings_window)
+        .expect("the Settings window is open");
+    let mut cx = VisualTestContext::from_window(handle, &window.cx);
+    let menu = hands_down(&mut cx, 40.);
+    assert_eq!(menu.len(), 6, "the pages: {menu:?}");
+    let fields = hands_down(&mut cx, 690.);
+    assert!(fields.len() > 2, "the switches and choices: {fields:?}");
+    let (top, end) = menu[4];
+    cx.simulate_click(at(40., (top + end) / 2.), Modifiers::none());
+    cx.run_until_parked();
+    let others = hands_down(&mut cx, 690.);
+    assert_ne!(others, fields, "a press goes through to the page");
+}
+
+#[test]
+fn a_button_of_file_info_has_the_hand_once_it_can_be_pressed() {
+    let mut window = Window::open_in_root("hand-tags", Window::silent());
+    open_tags_for(
+        &mut window,
+        &[tagged("hand.flac", "First Light", "Kalyna Drift")],
+    );
+    let (mut cx, _) = tag_window(&mut window);
+    let hands = |cx: &mut VisualTestContext| {
+        let size = cx.update(|window, _| window.viewport_size());
+        let row = f32::from(size.height) - 20.;
+        let across = (0..f32::from(size.width) as i32).step_by(4);
+        across
+            .filter(|x| pointer(cx, *x as f32, row) == "PointingHand")
+            .count()
+    };
+    let before = hands(&mut cx);
+    assert!(before > 0, "Close");
+    type_tag(&mut window, "Title", "Second Light");
+    assert!(hands(&mut cx) > before, "Save");
+}
+
 #[test]
 fn the_window_tells_the_outside_what_plays_and_takes_its_requests() {
     let mut window = Window::open(
@@ -689,7 +777,7 @@ fn the_window_tells_the_outside_what_plays_and_takes_its_requests() {
         player.save_resume();
         player.resume_last();
     });
-    window.update(|player, window, _| player.window_moved(window));
+    window.update(|player, window, cx| player.window_moved(window, cx));
     window.update(|player, _, _| player.save_position_if_due());
     window.update(|player, _, _| player.set_track_number(u64::MAX, 7));
 }
@@ -2674,8 +2762,10 @@ static CANCEL_AT_SECOND: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// search is sure of, one it is not, one it knows nothing of. The first has
 /// an album already.
 fn table_window(name: &str) -> (Window, Vec<PathBuf>) {
-    REQUESTS.store(0, std::sync::atomic::Ordering::SeqCst);
     let mut window = Window::open_in_root(name, Window::silent());
+    // An open window holds the other window tests back, so only this test's
+    // requests are counted from here on.
+    REQUESTS.store(0, std::sync::atomic::Ordering::SeqCst);
     let files = vec![
         tagged(&format!("{name}-a.flac"), "Obijmy", "Okean Elzy"),
         tagged(&format!("{name}-b.flac"), "Druh", "Okean Elzy"),
@@ -2843,6 +2933,325 @@ fn save_ticked_writes_only_ticked_rows_and_the_switch_decides_on_filled_fields()
         crate::tags::read(&files[0]).unwrap().album.as_deref(),
         Some("Gloria")
     );
+}
+
+/// The Cover Art Archive in these tests: a cover of its own shade for each
+/// release that has one, no cover for "rel-bare", and no connection while
+/// `offline`. It notes what it was asked for.
+#[derive(Clone, Default)]
+struct FakeCovers {
+    asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    offline: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FakeCovers {
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    fn set_offline(&self, offline: bool) {
+        self.offline
+            .store(offline, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The picture the archive has for `release`.
+fn archived(release: &str) -> Vec<u8> {
+    png_bytes(1200, 1200, release.bytes().last().unwrap())
+}
+
+/// The same picture as a file stores it.
+fn stored(release: &str) -> Vec<u8> {
+    crate::tags::normalize_cover(&archived(release)).unwrap()
+}
+
+impl crate::lookup::covers::Client for FakeCovers {
+    fn front(&self, release: &str) -> Result<Option<Vec<u8>>, crate::lookup::covers::Error> {
+        self.asked.lock().unwrap().push(release.to_string());
+        if self.offline.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::lookup::covers::Error::Offline(
+                "no connection".into(),
+            ));
+        }
+        Ok((release != "rel-bare").then(|| archived(release)))
+    }
+}
+
+/// One recording on three releases: two with a cover, one without.
+const COVERED: &str = r#"{"recordings": [
+  {"title": "Obijmy", "length": 1000, "artist-credit": [{"name": "Okean Elzy"}],
+   "releases": [{"id": "rel-a", "title": "Gloria", "date": "2005"},
+                {"id": "rel-b", "title": "Live", "date": "2012"},
+                {"id": "rel-bare", "title": "Best of", "date": "2020"}]}
+]}"#;
+
+/// A File info window for one track, with `cover` in the file or none, whose
+/// Find info knows [`COVERED`].
+fn covers_window(name: &str, cover: Option<&[u8]>) -> (Window, PathBuf, FakeCovers) {
+    let mut window = Window::open_in_root(name, Window::silent());
+    let archive = FakeCovers::default();
+    let given = archive.clone();
+    window.update(|player, _, _| player.lookup_covers = Some(std::sync::Arc::new(given)));
+    let path = with_cover(&format!("{name}.flac"), cover);
+    open_tags_for(&mut window, std::slice::from_ref(&path));
+    (window, path, archive)
+}
+
+/// What the window says about the found cover once the archive answered.
+fn found_cover(window: &mut Window) -> String {
+    for _ in 0..200 {
+        let (cx, view) = tag_window(window);
+        let said = view.read_with(&cx, |tags, _| tags.found_cover());
+        if said != "Loading the cover..." {
+            return said;
+        }
+        window.wait(20);
+    }
+    panic!("the cover didn't come");
+}
+
+fn cover_in(path: &std::path::Path) -> Option<Vec<u8>> {
+    crate::tags::read(path)
+        .unwrap()
+        .cover
+        .map(|cover| cover.data)
+}
+
+/// BS45: a track without a cover gets the one of the release found, in the
+/// file on Save and not before.
+#[test]
+fn a_found_cover_fills_an_empty_place_and_save_writes_it() {
+    let (mut window, path, archive) = covers_window("found-cover", None);
+    search_with(&mut window, Ok(COVERED));
+    assert_eq!(found_cover(&mut window), "filled");
+    assert_eq!(cover_kind(&mut window), "new", "shown before Save");
+    assert_eq!(cover_in(&path), None, "not written yet");
+    save_tags(&mut window);
+    assert_eq!(cover_in(&path), Some(stored("rel-a")));
+    assert_eq!(cover_kind(&mut window), "one");
+    assert_eq!(
+        found_cover(&mut window),
+        "nothing",
+        "the track has it: nothing to say"
+    );
+    assert_eq!(archive.asked(), ["rel-a"]);
+}
+
+/// BS45: a track that has a cover keeps it until the found one is ticked.
+#[test]
+fn a_found_cover_is_offered_beside_the_tracks_own() {
+    let own = png_bytes(64, 64, 10);
+    let (mut window, path, _) = covers_window("found-cover-offer", Some(&own));
+    let before = cover_in(&path);
+    search_with(&mut window, Ok(COVERED));
+    assert_eq!(found_cover(&mut window), "offered");
+    assert_eq!(cover_kind(&mut window), "one", "its own stays");
+    on_tags(&mut window, |tags, _, cx| tags.tick_found_cover(true, cx));
+    assert_eq!(found_cover(&mut window), "taken");
+    assert_eq!(cover_kind(&mut window), "new");
+    on_tags(&mut window, |tags, _, cx| tags.tick_found_cover(false, cx));
+    assert_eq!(found_cover(&mut window), "offered");
+    assert_eq!(cover_kind(&mut window), "one", "unticked: its own is back");
+    assert_eq!(cover_in(&path), before);
+    on_tags(&mut window, |tags, window, cx| tags.use_all(window, cx));
+    assert_eq!(
+        found_cover(&mut window),
+        "taken",
+        "all found values: it too"
+    );
+    save_tags(&mut window);
+    assert_eq!(cover_in(&path), Some(stored("rel-a")));
+}
+
+/// BS45: another match brings its own release's cover and takes the first
+/// one's out; a release asked about once is not asked about again.
+#[test]
+fn another_match_brings_its_own_cover() {
+    let (mut window, _, archive) = covers_window("found-cover-other", None);
+    search_with(&mut window, Ok(COVERED));
+    assert_eq!(found_cover(&mut window), "filled");
+    on_tags(&mut window, |tags, window, cx| tags.pick(2, window, cx));
+    assert_eq!(
+        found_cover(&mut window),
+        "The Cover Art Archive has no cover of this release"
+    );
+    assert_eq!(cover_kind(&mut window), "none", "the first one's is out");
+    on_tags(&mut window, |tags, window, cx| tags.pick(0, window, cx));
+    assert_eq!(found_cover(&mut window), "filled", "known already");
+    assert_eq!(archive.asked(), ["rel-a", "rel-bare"]);
+}
+
+/// BS45: a cover changed by hand is left alone by another match, and a found
+/// one removed by hand can be ticked back.
+#[test]
+fn a_cover_changed_by_hand_is_the_users() {
+    let (mut window, _, _) = covers_window("found-cover-hand", None);
+    search_with(&mut window, Ok(COVERED));
+    assert_eq!(found_cover(&mut window), "filled");
+    on_tags(&mut window, |tags, _, cx| tags.remove_cover(cx));
+    assert_eq!(cover_kind(&mut window), "none");
+    assert_eq!(found_cover(&mut window), "offered");
+    window.update(|_, _, cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(
+            &gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png_bytes(50, 50, 120)),
+        ))
+    });
+    on_tags(&mut window, |tags, _, cx| tags.paste_cover(cx));
+    on_tags(&mut window, |tags, window, cx| tags.pick(1, window, cx));
+    assert_eq!(found_cover(&mut window), "offered");
+    assert_eq!(cover_kind(&mut window), "new", "the pasted one stays");
+}
+
+/// A cover that didn't come says why, and can be asked for again.
+#[test]
+fn a_cover_that_failed_to_load_says_why_and_is_tried_again() {
+    let (mut window, _, archive) = covers_window("found-cover-offline", None);
+    archive.set_offline(true);
+    search_with(&mut window, Ok(COVERED));
+    assert_eq!(
+        found_cover(&mut window),
+        "Couldn't load the cover: no connection"
+    );
+    assert_eq!(tag_text(&mut window, "Album"), "Gloria", "the rest is here");
+    archive.set_offline(false);
+    on_tags(&mut window, |tags, _, cx| tags.load_cover_again(cx));
+    assert_eq!(found_cover(&mut window), "filled");
+}
+
+/// MusicBrainz for the covers of the table: the first two tracks are on one
+/// release, the third is on one without a cover.
+struct CoveredMusicBrainz;
+
+impl crate::lookup::musicbrainz::Client for CoveredMusicBrainz {
+    fn get(&self, url: &str) -> Result<String, crate::lookup::musicbrainz::Error> {
+        let query = url::form_urlencoded_query(url);
+        let (title, release) = ["Obijmy", "Druh", "Nowhere"]
+            .into_iter()
+            .zip(["rel-a", "rel-a", "rel-bare"])
+            .find(|(title, _)| query.contains(title))
+            .unwrap();
+        Ok(format!(
+            r#"{{"recordings": [{{"title": "{title}", "artist-credit": [{{"name": "Okean Elzy"}}],
+              "releases": [{{"id": "{release}", "title": "Gloria", "date": "2005"}},
+                           {{"id": "rel-b", "title": "Live", "date": "2012"}}]}}]}}"#
+        ))
+    }
+}
+
+/// [`table_window`] with covers; the first track has one of its own.
+fn covers_table(name: &str) -> (Window, Vec<PathBuf>, FakeCovers) {
+    let (mut window, files) = table_window(name);
+    let own = crate::tags::Edit {
+        cover: crate::tags::CoverChange::Replace(
+            crate::tags::normalize_cover(&png_bytes(64, 64, 10)).unwrap(),
+        ),
+        ..Default::default()
+    };
+    crate::tags::write(&files[0], &own).unwrap();
+    let archive = FakeCovers::default();
+    let given = archive.clone();
+    window.update(|player, _, _| {
+        player.lookup_client = Some(std::sync::Arc::new(CoveredMusicBrainz));
+        player.lookup_covers = Some(std::sync::Arc::new(given));
+    });
+    (window, files, archive)
+}
+
+fn save_table(window: &mut Window) {
+    on_tags(window, |tags, window, cx| tags.save_table(window, cx));
+    for _ in 0..100 {
+        let (cx, view) = tag_window(window);
+        if !view.read_with(&cx, |tags, _| tags.in_table()) {
+            return;
+        }
+        window.wait(20);
+    }
+    panic!("the table didn't save");
+}
+
+fn table_covers(window: &mut Window) -> Vec<&'static str> {
+    let (cx, view) = tag_window(window);
+    view.read_with(&cx, |tags, _| tags.table_covers())
+}
+
+/// BS45: the table loads each release's cover once; Save ticked gives it to
+/// the tracks without one, and to the others with the switch on.
+#[test]
+fn the_table_brings_covers_and_the_switch_decides_on_the_ones_there() {
+    let (mut window, files, archive) = covers_table("table-covers");
+    let own = cover_in(&files[0]);
+    find_for_all(&mut window);
+    wait_for_table(&mut window);
+    window.draw();
+    assert_eq!(table_covers(&mut window), ["ready", "ready", "missing"]);
+    assert_eq!(archive.asked(), ["rel-a", "rel-bare"], "one ask a release");
+    save_table(&mut window);
+    assert_eq!(cover_in(&files[0]), own, "its own stays");
+    assert_eq!(cover_in(&files[1]), Some(stored("rel-a")));
+    assert_eq!(cover_in(&files[2]), None);
+    find_for_all(&mut window);
+    wait_for_table(&mut window);
+    on_tags(&mut window, |tags, _, cx| tags.replace_existing(true, cx));
+    save_table(&mut window);
+    assert_eq!(cover_in(&files[0]), Some(stored("rel-a")), "replaced");
+}
+
+/// BS55 for covers: the line counts the ones that failed, and the button for
+/// the failed rows asks for them again.
+#[test]
+fn covers_that_failed_in_the_table_are_counted_and_tried_again() {
+    let (mut window, _, archive) = covers_table("table-covers-offline");
+    archive.set_offline(true);
+    find_for_all(&mut window);
+    wait_for_table(&mut window);
+    let status = |window: &mut Window| {
+        let (cx, view) = tag_window(window);
+        view.read_with(&cx, |tags, _| tags.table_status()).unwrap()
+    };
+    assert_eq!(table_covers(&mut window), ["failed", "failed", "failed"]);
+    assert!(status(&mut window).ends_with("3 covers couldn't be loaded"));
+    archive.set_offline(false);
+    on_tags(&mut window, |tags, window, cx| {
+        tags.retry_failed_rows(window, cx)
+    });
+    wait_for_table(&mut window);
+    assert_eq!(table_covers(&mut window), ["ready", "ready", "missing"]);
+    assert!(status(&mut window).ends_with("of them sure"));
+}
+
+/// BS45: another match of a row brings its own release's cover.
+#[test]
+fn another_match_of_a_row_brings_its_own_cover() {
+    let (mut window, files, archive) = covers_table("table-covers-pick");
+    find_for_all(&mut window);
+    wait_for_table(&mut window);
+    on_tags(&mut window, |tags, _, cx| tags.pick_row_candidate(1, 1, cx));
+    wait_for_table(&mut window);
+    assert_eq!(archive.asked(), ["rel-a", "rel-bare", "rel-b"]);
+    save_table(&mut window);
+    assert_eq!(cover_in(&files[1]), Some(stored("rel-b")));
+}
+
+/// Cancel stops the covers too: a row that waited for one has none.
+#[test]
+fn cancel_stops_the_covers() {
+    let (mut window, _, _) = covers_table("table-covers-cancel");
+    find_for_all(&mut window);
+    wait_for_table(&mut window);
+    let (mut cx, view) = tag_window(&mut window);
+    view.update_in(&mut cx, |tags, _, cx| {
+        tags.pick_row_candidate(1, 1, cx);
+        assert_eq!(tags.table_covers()[1], "loading");
+        assert!(tags.table_running(), "Save ticked waits for it");
+        assert!(
+            tags.table_status()
+                .unwrap()
+                .ends_with("Loading covers, 1 left")
+        );
+        tags.cancel_batch(cx);
+        assert_eq!(tags.table_covers()[1], "unasked");
+        assert!(!tags.table_running());
+    });
 }
 
 /// The window's own name, as it was last set.

@@ -25,6 +25,7 @@ pub mod title_bar;
 pub mod transport;
 pub mod vis_menu;
 pub mod volume;
+mod widgets;
 #[cfg(test)]
 mod window_tests;
 
@@ -374,6 +375,8 @@ pub struct Player {
     /// Recognising by sound (AcoustID); none: the real one, unless a test
     /// gave MusicBrainz a stand-in, which then means no recognition.
     pub(crate) lookup_sound: Option<crate::lookup::Sound>,
+    /// The covers Find info loads (the Cover Art Archive), on the same terms.
+    pub(crate) lookup_covers: Option<std::sync::Arc<dyn crate::lookup::covers::Client>>,
     /// The place the last seek asked for, shown until the engine's position
     /// is from after it (BS51).
     pub(crate) seek_hold: Option<transport::SeekHold>,

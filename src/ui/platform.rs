@@ -196,6 +196,11 @@ pub fn reduce_motion() -> bool {
     false
 }
 
+/// Set while the window is hidden to the tray. One that starts there was never
+/// shown: GPUI puts it in its place when it shows it for the first time.
+#[cfg(windows)]
+static HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Hide the window without closing it. The tray icon is the way back.
 pub fn hide_window(window: &mut Window, cx: &mut App) {
     #[cfg(windows)]
@@ -208,6 +213,7 @@ pub fn hide_window(window: &mut Window, cx: &mut App) {
             unsafe {
                 ShowWindow(hwnd, SW_HIDE);
             }
+            HIDDEN.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -245,12 +251,18 @@ pub fn restore(native: Native) {
     #[cfg(windows)]
     if let Some(hwnd) = native.hwnd {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SW_RESTORE, SetForegroundWindow, ShowWindow,
+            IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
         };
 
-        // SAFETY: SW_RESTORE and SetForegroundWindow only affect our own window.
+        let was_hidden = HIDDEN.swap(false, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: all of these only ask about or affect our own window.
         unsafe {
-            ShowWindow(hwnd, SW_RESTORE);
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else if was_hidden {
+                // SW_RESTORE would take a maximized window back to its size.
+                ShowWindow(hwnd, SW_SHOW);
+            }
             SetForegroundWindow(hwnd);
         }
     }

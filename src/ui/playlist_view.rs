@@ -442,6 +442,7 @@ impl Player {
                     .text_size(self.u(ROW_TEXT))
                     .text_color(hsla(color))
                     .font_features(tabular_numbers())
+                    .cursor_pointer()
                     .child(
                         div()
                             .flex_none()

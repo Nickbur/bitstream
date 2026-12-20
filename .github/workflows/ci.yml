@@ -22,6 +22,9 @@ env:
 
 jobs:
     ffmpeg:
+        # A pull request from develop holds what the push to develop has checked already.
+        # Without this job the Windows build is skipped too.
+        if: github.event.pull_request.head.label != format('{0}:develop', github.repository_owner)
         uses: ./.github/workflows/ffmpeg-windows.yml
 
     windows:
@@ -90,6 +93,7 @@ jobs:
 
     macos:
         name: Build (macOS)
+        if: github.event.pull_request.head.label != format('{0}:develop', github.repository_owner)
         runs-on: macos-latest
         steps:
             - uses: actions/checkout@v7

@@ -6,6 +6,7 @@
 //! the program and where to read about it, JSON (`fmt=json`). The network
 //! sits behind [`Client`], so tests never touch it.
 
+use super::http;
 use serde::Deserialize;
 use std::fmt;
 use std::sync::Mutex;
@@ -14,8 +15,10 @@ use std::time::{Duration, Instant};
 const ENDPOINT: &str = "https://musicbrainz.org/ws/2/recording";
 /// MusicBrainz allows one request a second.
 const MIN_GAP: Duration = Duration::from_secs(1);
-/// How many recordings one search asks for.
-const LIMIT: &str = "8";
+/// How many recordings one search asks for: the most MusicBrainz gives. A
+/// well-known song is on dozens of compilations, each with a recording of its
+/// own, and the one on the studio album can be anywhere among them.
+const LIMIT: &str = "100";
 
 /// A score at or above this is a sure match: the title and the artist are
 /// the same or nearly, and the length is close.
@@ -619,15 +622,8 @@ pub struct Http {
 
 impl Http {
     pub fn new() -> Result<Http, Error> {
-        let agent = format!(
-            "Bitstream/{} ( https://burakov.net )",
-            env!("CARGO_PKG_VERSION")
-        );
-        let client = reqwest::blocking::Client::builder()
-            .user_agent(agent)
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| Error::Offline(e.to_string()))?;
+        let client =
+            http::client(Duration::from_secs(15)).map_err(|e| Error::Offline(e.to_string()))?;
         Ok(Http {
             client,
             last: Mutex::new(None),
@@ -648,32 +644,17 @@ impl Client for Http {
             .get(url)
             .header("Accept", "application/json")
             .send()
-            .map_err(|e| Error::Offline(describe(&e)))?;
+            .map_err(|e| Error::Offline(http::describe(&e)))?;
         let status = response.status();
         if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-            let asked = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.trim().parse::<u64>().ok())
-                .map(Duration::from_secs);
-            return Err(Error::Busy(asked));
+            return Err(Error::Busy(http::retry_after(&response)));
         }
         if !status.is_success() {
             return Err(Error::Offline(format!("it answered {status}")));
         }
-        response.text().map_err(|e| Error::Offline(describe(&e)))
-    }
-}
-
-/// Why a request failed, in a few plain words.
-fn describe(error: &reqwest::Error) -> String {
-    if error.is_timeout() {
-        "it didn't answer in time".to_string()
-    } else if error.is_connect() {
-        "no connection".to_string()
-    } else {
-        error.to_string()
+        response
+            .text()
+            .map_err(|e| Error::Offline(http::describe(&e)))
     }
 }
 
@@ -797,6 +778,7 @@ mod tests {
         assert_eq!(url.host_str(), Some("musicbrainz.org"));
         let pairs: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(pairs["fmt"], "json");
+        assert_eq!(pairs["limit"], "100", "the most one search gives");
         assert_eq!(
             pairs["query"],
             r#"recording:"Obijmy" AND artist:"Okean \"Elzy\"""#

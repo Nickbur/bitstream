@@ -1,5 +1,18 @@
 {
-    "roots": ["src", "scripts", "README.md", "BUILD.md", "Cargo.toml", "build.rs", "package.json", "vitest.config.mjs"],
+    "roots": [
+        "src",
+        "scripts",
+        "README.md",
+        "BUILD.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "CODE_OF_CONDUCT.md",
+        ".github",
+        "Cargo.toml",
+        "build.rs",
+        "package.json",
+        "vitest.config.mjs"
+    ],
     "extensions": [
         ".ts",
         ".tsx",
@@ -20,7 +33,16 @@
         ".toml"
     ],
     "exclude": ["scripts/unslop-check.test.mjs"],
-    "copy": ["src", "README.md", "BUILD.md", "Cargo.toml"],
+    "copy": [
+        "src",
+        "README.md",
+        "BUILD.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "CODE_OF_CONDUCT.md",
+        ".github",
+        "Cargo.toml"
+    ],
     "allowWords": [],
     "allowedFonts": []
 }
