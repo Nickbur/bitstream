@@ -25,6 +25,7 @@ pub mod title_bar;
 pub mod transport;
 pub mod vis_menu;
 pub mod volume;
+mod widgets;
 #[cfg(test)]
 mod window_tests;
 

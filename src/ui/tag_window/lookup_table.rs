@@ -14,15 +14,15 @@ use crate::lookup::Note;
 use crate::lookup::batch::{self, Job, Outcome};
 use crate::lookup::musicbrainz::{self, Candidate};
 use crate::tags::{self, Edit, Fields};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::super::theme::{DANGER, HOVER, MUTED, SELECTED, hsla};
+use super::super::widgets::{button, button_when, checkbox};
 
 /// The cancel flag of the last batch started, for a test to set from the
 /// request it wants to stop at.
@@ -565,7 +565,7 @@ impl TagWindow {
         let view = cx.entity().downgrade();
         let switch = {
             let view = view.clone();
-            Checkbox::new("tags-replace-existing")
+            checkbox("tags-replace-existing")
                 .checked(batch.replace_existing)
                 .label("Also replace values and covers the tracks already have")
                 .on_click(move |on: &bool, _, app| {
@@ -640,7 +640,7 @@ impl TagWindow {
         };
         let tick: AnyElement = if row.state == RowState::Found {
             let view = view.clone();
-            Checkbox::new(("tags-row-tick", index))
+            checkbox(("tags-row-tick", index))
                 .checked(row.ticked)
                 .on_click(move |on: &bool, _, app| {
                     let on = *on;
@@ -732,7 +732,7 @@ impl TagWindow {
         let mut buttons = Vec::new();
         if busy {
             buttons.push(
-                Button::new("tags-cancel")
+                button("tags-cancel")
                     .label("Cancel")
                     .small()
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_batch(cx)))
@@ -747,7 +747,7 @@ impl TagWindow {
         });
         if any_failed && !busy {
             buttons.push(
-                Button::new("tags-retry-failed")
+                button("tags-retry-failed")
                     .label("Search failed rows again")
                     .small()
                     .on_click(cx.listener(|this, _, window, cx| this.retry_failed(window, cx)))
@@ -755,18 +755,18 @@ impl TagWindow {
             );
         }
         buttons.push(
-            Button::new("tags-back")
+            button("tags-back")
                 .label("Back")
                 .small()
                 .on_click(cx.listener(|this, _, _, cx| this.leave_table(cx)))
                 .into_any_element(),
         );
+        let can_save = !busy && !self.saving && self.ticked_rows() > 0;
         buttons.push(
-            Button::new("tags-save-ticked")
+            button_when(can_save, "tags-save-ticked")
                 .label("Save ticked")
                 .small()
                 .primary()
-                .disabled(busy || self.saving || self.ticked_rows() == 0)
                 .on_click(cx.listener(|this, _, window, cx| this.save_ticked(window, cx)))
                 .into_any_element(),
         );

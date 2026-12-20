@@ -10,6 +10,7 @@ use super::layout::STRIP_HEIGHT;
 use super::settings_window::settings_scale;
 use super::theme::{ACCENT, DANGER, HOVER, MUTED, SELECTED, STRIP, hsla};
 use super::title_bar::strip_button;
+use super::widgets::{button, button_when, checkbox};
 use crate::format;
 use crate::lookup::covers;
 use crate::lookup::musicbrainz::{self, Candidate};
@@ -18,10 +19,9 @@ use crate::media::TrackMeta;
 use crate::playlist::{Entry, Location};
 use crate::tags::{self, Change, CoverChange, Edit, Fields};
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::*;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1477,7 +1477,7 @@ impl TagWindow {
             .map(|index| {
                 let offer = &self.offers[index];
                 let view = cx.entity().downgrade();
-                Checkbox::new(("tags-offer", index))
+                checkbox(("tags-offer", index))
                     .checked(offer.ticked)
                     .label(format!("Found: {}", offer.found))
                     .on_click(move |ticked: &bool, window, app| {
@@ -1589,24 +1589,21 @@ impl TagWindow {
                     .flex()
                     .gap(u(6.))
                     .child(
-                        Button::new("tags-cover-replace")
+                        button_when(editable, "tags-cover-replace")
                             .label("Replace...")
                             .xsmall()
-                            .disabled(!editable)
                             .on_click(cx.listener(|this, _, _, cx| this.choose_cover(cx))),
                     )
                     .child(
-                        Button::new("tags-cover-paste")
+                        button_when(can_paste, "tags-cover-paste")
                             .label("Paste")
                             .xsmall()
-                            .disabled(!can_paste)
                             .on_click(cx.listener(|this, _, _, cx| this.paste_cover(cx))),
                     )
                     .child(
-                        Button::new("tags-cover-remove")
+                        button_when(can_remove, "tags-cover-remove")
                             .label("Remove")
                             .xsmall()
-                            .disabled(!can_remove)
                             .on_click(cx.listener(|this, _, _, cx| this.remove_cover(cx))),
                     ),
             )
@@ -1684,7 +1681,7 @@ impl TagWindow {
             .children(
                 (!self.offers.is_empty() || self.is_cover_offered()).then(|| {
                     div().flex_none().pt(u(4.)).child(
-                        Button::new("tags-use-all")
+                        button("tags-use-all")
                             .label("Use all found values")
                             .xsmall()
                             .on_click(
@@ -1747,11 +1744,10 @@ impl TagWindow {
         let buttons = if in_table {
             self.table_buttons(scale, cx)
         } else {
-            let save = Button::new("tags-save")
+            let save = button_when(can_save, "tags-save")
                 .label("Save")
                 .small()
                 .primary()
-                .disabled(!can_save)
                 .on_click(cx.listener(|this, _, window, cx| this.save(false, window, cx)));
             let save = if can_save {
                 save
@@ -1764,14 +1760,13 @@ impl TagWindow {
                 "Find info"
             };
             vec![
-                Button::new("tags-find")
+                button_when(can_find, "tags-find")
                     .label(find_label)
                     .small()
-                    .disabled(!can_find)
                     .on_click(cx.listener(|this, _, window, cx| this.find_info(window, cx)))
                     .into_any_element(),
                 save.into_any_element(),
-                Button::new("tags-close-button")
+                button("tags-close-button")
                     .label("Close")
                     .small()
                     .on_click(cx.listener(|this, _, window, cx| this.request_close(window, cx)))

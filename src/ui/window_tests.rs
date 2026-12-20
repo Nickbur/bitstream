@@ -656,6 +656,94 @@ fn the_settings_window_opens_shows_every_page_and_applies_changes() {
     cx.run_until_parked();
 }
 
+/// What the pointer looks like at a point of a window: an arrow when nobody
+/// says.
+fn pointer(cx: &mut VisualTestContext, x: f32, y: f32) -> String {
+    cx.simulate_mouse_move(at(x, y), None, Modifiers::none());
+    cx.run_until_parked();
+    let id = cx.update(|window, _| window.window_handle().window_id().as_u64());
+    let state = cx.read(gpui_kit::App::debug_state);
+    let windows = state["windows"].as_array().expect("a list of windows");
+    let this = windows.iter().find(|window| window["id"] == id);
+    let style = this.expect("this window")["cursor_style"].as_str();
+    style.unwrap_or("Arrow").to_string()
+}
+
+/// Where the hand begins and ends on the way down a window.
+fn hands_down(cx: &mut VisualTestContext, x: f32) -> Vec<(f32, f32)> {
+    const STEP: f32 = 2.;
+    let height = cx.update(|window, _| f32::from(window.viewport_size().height));
+    let mut hands: Vec<(f32, f32)> = Vec::new();
+    let mut y = layout::STRIP_HEIGHT;
+    while y < height {
+        if pointer(cx, x, y) == "PointingHand" {
+            match hands.last_mut() {
+                Some((_, end)) if *end == y => *end = y + STEP,
+                _ => hands.push((y, y + STEP)),
+            }
+        }
+        y += STEP;
+    }
+    hands
+}
+
+#[test]
+fn the_pointer_is_a_hand_over_what_can_be_pressed() {
+    const HAND: &str = "PointingHand";
+    let mut window = Window::open("hand", Window::silent());
+    window.update(|player, _, cx| {
+        player.playlist.append(crate::playlist::test_entries(3));
+        player.refresh_view(cx);
+    });
+    window.draw();
+    let (top, ..) = list_place(&mut window);
+    let (play_x, play_y) = transport(1);
+    let cx = &mut window.cx;
+    assert_eq!(pointer(cx, play_x, play_y), HAND, "Play");
+    assert_eq!(pointer(cx, 60., top + 4.), HAND, "a track");
+    let strip = layout::STRIP_HEIGHT / 2.;
+    assert_eq!(pointer(cx, 10., strip), HAND, "the menu");
+    assert_eq!(pointer(cx, 200., strip), "Arrow", "the title strip");
+    assert_eq!(pointer(cx, layout::WIDTH - 10., strip), "Arrow", "close");
+
+    window.act(OpenSettings);
+    let handle = window
+        .read(|player| player.settings_window)
+        .expect("the Settings window is open");
+    let mut cx = VisualTestContext::from_window(handle, &window.cx);
+    let menu = hands_down(&mut cx, 40.);
+    assert_eq!(menu.len(), 6, "the pages: {menu:?}");
+    let fields = hands_down(&mut cx, 690.);
+    assert!(fields.len() > 2, "the switches and choices: {fields:?}");
+    let (top, end) = menu[4];
+    cx.simulate_click(at(40., (top + end) / 2.), Modifiers::none());
+    cx.run_until_parked();
+    let others = hands_down(&mut cx, 690.);
+    assert_ne!(others, fields, "a press goes through to the page");
+}
+
+#[test]
+fn a_button_of_file_info_has_the_hand_once_it_can_be_pressed() {
+    let mut window = Window::open_in_root("hand-tags", Window::silent());
+    open_tags_for(
+        &mut window,
+        &[tagged("hand.flac", "First Light", "Kalyna Drift")],
+    );
+    let (mut cx, _) = tag_window(&mut window);
+    let hands = |cx: &mut VisualTestContext| {
+        let size = cx.update(|window, _| window.viewport_size());
+        let row = f32::from(size.height) - 20.;
+        let across = (0..f32::from(size.width) as i32).step_by(4);
+        across
+            .filter(|x| pointer(cx, *x as f32, row) == "PointingHand")
+            .count()
+    };
+    let before = hands(&mut cx);
+    assert!(before > 0, "Close");
+    type_tag(&mut window, "Title", "Second Light");
+    assert!(hands(&mut cx) > before, "Save");
+}
+
 #[test]
 fn the_window_tells_the_outside_what_plays_and_takes_its_requests() {
     let mut window = Window::open(

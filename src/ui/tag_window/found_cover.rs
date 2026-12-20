@@ -4,7 +4,7 @@
 //! any found value, a cover fills an empty place at once and is offered where
 //! there is one already.
 
-use super::{Button, Checkbox, CoverView, TagWindow};
+use super::{CoverView, TagWindow};
 use crate::lookup::covers::{self, Cover, Error};
 use crate::lookup::musicbrainz::Candidate;
 use crate::tags::{self, CoverChange};
@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::super::theme::{ACCENT, MUTED, hsla};
+use super::super::widgets::{button, checkbox};
 
 /// The side of a found cover offered beside the track's own.
 const OFFER_SIDE: f32 = 84.;
@@ -323,7 +324,7 @@ impl TagWindow {
                             .object_fit(ObjectFit::Contain)
                     }))
                     .child(
-                        Checkbox::new("tags-found-cover")
+                        checkbox("tags-found-cover")
                             .checked(ticked)
                             .label("Found")
                             .on_click(move |on: &bool, _, app| {
@@ -333,7 +334,7 @@ impl TagWindow {
                     )
             }
             Beside::Failed(why) => column().child(line(why, MUTED)).child(
-                Button::new("tags-cover-again")
+                button("tags-cover-again")
                     .label("Try again")
                     .xsmall()
                     .on_click(cx.listener(|this, _, _, cx| this.retry_cover(cx))),

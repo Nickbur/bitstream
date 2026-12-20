@@ -85,6 +85,7 @@ impl Player {
             .bg(hsla(STRIP))
             .child(
                 self.strip_button("strip-menu", "icons/menu.svg")
+                    .cursor_pointer()
                     .on_click(cx.listener(|this, _, window, cx| this.show_menu(window, cx))),
             )
             .child(
