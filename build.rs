@@ -71,6 +71,14 @@ fn link_native_libraries() {
         // removes the folders of this machine added below.
         println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path");
         println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");
+        // `rsmpeg` links all seven FFmpeg libraries and the player calls
+        // three, so those without a caller are dropped. The three go first:
+        // libavdevice and libavfilter re-export functions of theirs, and the
+        // linker takes a function from the first library that has it.
+        for library in ["avutil", "avcodec", "avformat"] {
+            println!("cargo:rustc-link-lib=dylib={library}");
+        }
+        println!("cargo:rustc-link-arg=-Wl,-dead_strip_dylibs");
     }
     for (name, link) in LIBRARIES {
         let base = root.join("native").join(name);

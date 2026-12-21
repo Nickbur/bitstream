@@ -9,7 +9,7 @@
 // Microsoft's C++ runtime (owner's choice E4-G3), taken from Visual Studio's redistributable folder; the rest are
 // Windows' own. cargo-packager's `resources` in Cargo.toml take target/package/windows/* into the installer.
 //
-// macOS (not run on a Mac yet): `otool` lists what the binary and each library load; everything outside the
+// macOS: `otool` lists what the binary and each library load; everything outside the
 // system goes into target/package/macos, named @rpath/<file>, and the binary loses the build machine's search
 // paths. The script then writes target/package/macos-packager.json, Cargo.toml's packager settings with those
 // files as `frameworks` (cargo-packager copies them into Contents/Frameworks and signs them), for
