@@ -126,6 +126,33 @@ mod tests {
         assert!(loaded.configuration.contains("--enable-shared"));
     }
 
+    /// Without the linker settings in build.rs the program also loads
+    /// FFmpeg libraries it never calls. Those have no notice, and
+    /// scripts/stage-native.mjs refuses to package them.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_program_loads_only_ffmpeg_libraries_the_notices_name() {
+        let program = std::env::current_exe().expect("the path of the test program");
+        let otool = std::process::Command::new("otool")
+            .arg("-L")
+            .arg(program)
+            .output()
+            .expect("otool comes with the linker");
+        let listing = String::from_utf8_lossy(&otool.stdout);
+        let ffmpeg: Vec<&str> = listing
+            .split_whitespace()
+            .filter_map(|word| word.strip_prefix("@rpath/"))
+            .filter(|name| name.starts_with("libav") || name.starts_with("libsw"))
+            .collect();
+        assert!(!ffmpeg.is_empty(), "no FFmpeg library in {listing}");
+        let notices = include_str!("../../NATIVE-NOTICES");
+        let unnamed: Vec<&str> = ffmpeg
+            .into_iter()
+            .filter(|name| !notices.contains(name))
+            .collect();
+        assert!(unnamed.is_empty(), "no notice names {unnamed:?}");
+    }
+
     #[test]
     fn gpl_or_nonfree_builds_are_refused() {
         let build = |license: &str, configuration: &str| Libraries {
