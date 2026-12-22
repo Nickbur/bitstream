@@ -32,6 +32,8 @@ use std::path::PathBuf;
 use std::sync::MutexGuard;
 use std::time::Duration;
 
+mod from_outside;
+
 /// A data folder of one test, deleted at the end.
 pub(crate) struct Folder(pub PathBuf);
 
@@ -117,7 +119,7 @@ impl Window {
         let data = folder.0.clone();
         let built = std::rc::Rc::new(std::cell::RefCell::new(None));
         let slot = built.clone();
-        let cx = if in_root {
+        let mut cx = if in_root {
             let handle = app.add_window(move |window, cx| {
                 let player =
                     cx.new(|cx| Player::new(window, cx, settings, data, true, Open::default()));
@@ -133,6 +135,10 @@ impl Window {
             VisualTestContext::from_window(*handle, &app)
         };
         let player = built.borrow_mut().take().expect("the player view");
+        // The guide for AI agents goes into the test's folder, never the
+        // real home.
+        let home = folder.0.join("home");
+        player.update(&mut cx, |player, _| player.home = Some(home));
         let mut window = Window {
             player,
             cx,

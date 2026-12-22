@@ -91,6 +91,11 @@ pub fn equalizer_path(data_dir: &Path) -> PathBuf {
     data_dir.join("equalizer.json")
 }
 
+/// How often and when each track played (spec 9, BS61).
+pub fn plays_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("plays.json")
+}
+
 /// The track and position to open at the next launch (spec 9).
 pub fn resume_path(data_dir: &Path) -> PathBuf {
     data_dir.join("resume.json")
@@ -142,6 +147,7 @@ mod tests {
             playlist_path(dir),
             equalizer_path(dir),
             resume_path(dir),
+            plays_path(dir),
             log_path(dir),
             show_request_path(dir),
             quit_request_path(dir),

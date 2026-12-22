@@ -1,6 +1,7 @@
 // The Rust half of the coverage gate (spec 14, `npm run build`): reads the JSON summary of `cargo llvm-cov` and fails
 // below 80% of the lines and regions of all the code, or below 90% in one of the logic groups the spec names: the
-// decoding pipeline, the playlist and CUE, the equalizer, the spectrum bands. Each group counts its files together.
+// decoding pipeline, the playlist and CUE, the equalizer, the spectrum bands, the control from outside. Each group
+// counts its files together.
 // Nothing is left out of the count: the window's drawing code has its off-screen window tests (owner's choice E4-G1).
 //
 //     node scripts/coverage-check.mjs target/llvm-cov-summary.json
@@ -14,7 +15,8 @@ export const LOGIC = 90;
 /**
  * The logic groups of spec 14, by the files under src/. The decoding pipeline is the audio folder without the
  * output devices (WASAPI exclusive mode, cpal's stream and the device list, which play on the machine's own device)
- * and without the tests' own helpers.
+ * and without the tests' own helpers. The control from outside is without what starts the player on the user's desktop
+ * and without the console program's one line of main.
  */
 export const GROUPS = [
     {
@@ -25,13 +27,23 @@ export const GROUPS = [
     { name: 'playlist and CUE', files: [/^playlist\//], except: [] },
     { name: 'equalizer', files: [/^eq\.rs$/, /^audio\/equalizer\.rs$/, /^audio\/limiter\.rs$/], except: [] },
     { name: 'spectrum bands', files: [/^vis\.rs$/], except: [] },
+    {
+        name: 'control from outside',
+        files: [/^crates\/(outside|commands)\//],
+        except: [/^crates\/outside\/start\.rs$/, /^crates\/commands\/main\.rs$/],
+    },
+    // Apart from the crates, so a report that misses them (cargo llvm-cov without --workspace) fails.
+    { name: 'commands in the player', files: [/^ui\/from_outside\//], except: [] },
 ];
 
-/** A file's path from src/, with forward slashes: `audio/chain.rs`. */
+/** A file's path from src/, with forward slashes: `audio/chain.rs`; one of a crate says which: `crates/outside/wire.rs`. */
 export function sourcePath(filename) {
     const path = filename.replace(/\\/g, '/');
     const at = path.lastIndexOf('/src/');
-    return at < 0 ? path : path.slice(at + '/src/'.length);
+    if (at < 0) return path;
+    const crate = /(?:^|\/)(crates\/[^/]+)$/.exec(path.slice(0, at));
+    const file = path.slice(at + '/src/'.length);
+    return crate ? `${crate[1]}/${file}` : file;
 }
 
 /** Lines and regions of `files` added up, with their percentages. */

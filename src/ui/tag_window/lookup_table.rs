@@ -140,7 +140,7 @@ impl Batch {
 
 /// What writing a found candidate does to one track: it fills the fields the
 /// track has empty, and replaces the ones that differ only when `replace`.
-pub(super) fn edit_for(candidate: &Candidate, fields: &Fields, replace: bool) -> Edit {
+pub(crate) fn edit_for(candidate: &Candidate, fields: &Fields, replace: bool) -> Edit {
     let mut edit = Edit::default();
     for (field, found) in found_fields(candidate) {
         let have = field.of(fields).unwrap_or_default();

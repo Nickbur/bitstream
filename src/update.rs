@@ -22,12 +22,23 @@ const PUBLIC_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IE
 const TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Where updates come from: the release feed, or a test server in tests.
+#[derive(Clone)]
 pub struct Feed {
     endpoint: Url,
     public_key: String,
 }
 
 impl Feed {
+    /// A feed at `endpoint` with the official key: a test points it at a
+    /// server that isn't there.
+    #[cfg(test)]
+    pub fn at(endpoint: &str) -> Feed {
+        Feed {
+            endpoint: endpoint.parse().expect("an address"),
+            ..Feed::official()
+        }
+    }
+
     pub fn official() -> Feed {
         Feed {
             endpoint: ENDPOINT.parse().expect("valid update endpoint"),

@@ -2,11 +2,13 @@
 //! previous, next, open, seek, volume and balance, between the playlist and
 //! the engine; and the sliders' drags.
 
+use super::from_outside::Loading;
 use super::play_state::Skip;
 use super::{Drag, Link, Player, Track};
 use crate::audio::{Event, Input, Status, StreamInfo};
 use crate::eq;
-use crate::playlist::{Advance, Location};
+use crate::playlist::{Advance, Location, Repeat};
+use crate::plays::Listening;
 use crate::settings;
 use gpui_kit::*;
 use std::time::{Duration, Instant};
@@ -96,6 +98,11 @@ pub(crate) fn seek_hint(
     }
 }
 
+/// The count of what is heard of `track`; none for a station.
+pub(crate) fn listening_to(track: &Track) -> Option<Listening> {
+    track.location.file().map(|_| Listening::to(track.key()))
+}
+
 impl Player {
     /// Seconds into the current track: the engine's position less where a
     /// CUE track starts in its file.
@@ -149,6 +156,7 @@ impl Player {
     fn play_chosen(&mut self, came: Advance) {
         if let Some(track) = self.take_current(came) {
             self.engine.load(track.for_engine(), true);
+            self.loading = Some(Loading::Play);
         }
     }
 
@@ -175,6 +183,7 @@ impl Player {
         if self.eq.track_started(&key) {
             self.save_equalizer();
         }
+        self.listening = listening_to(&track);
         self.track = Some(track.clone());
         self.reveal_current();
         Some(track)
@@ -280,6 +289,7 @@ impl Player {
 
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
         self.engine.stop();
+        self.loading = None;
         cx.notify();
     }
 
@@ -355,21 +365,34 @@ impl Player {
     /// Up and Down: the volume by a twentieth.
     pub(crate) fn nudge_volume(&mut self, step: i8, cx: &mut Context<Self>) {
         let volume = self.settings.volume + f32::from(step) * VOLUME_STEP;
+        self.volume_to(volume, cx);
+    }
+
+    /// Set the volume without a drag: the readout shows it for a moment, as
+    /// after one.
+    pub(crate) fn volume_to(&mut self, volume: f32, cx: &mut Context<Self>) {
         self.set_volume(volume);
-        self.readout = Some((
-            crate::format::volume(self.settings.volume),
-            Instant::now() + READOUT_LINGER,
-        ));
+        self.finish_slider(crate::format::volume(self.settings.volume), cx);
+    }
+
+    /// The same for the balance.
+    pub(crate) fn balance_to(&mut self, balance: f32, cx: &mut Context<Self>) {
+        self.set_balance(balance);
+        self.finish_slider(crate::format::balance(self.settings.balance), cx);
+    }
+
+    fn finish_slider(&mut self, readout: String, cx: &mut Context<Self>) {
+        self.readout = Some((readout, Instant::now() + READOUT_LINGER));
         self.save_settings();
         cx.notify();
     }
 
-    fn set_volume(&mut self, volume: f32) {
+    pub(super) fn set_volume(&mut self, volume: f32) {
         self.settings.volume = volume.clamp(0., 1.);
         self.engine.set_volume(self.settings.volume);
     }
 
-    fn set_balance(&mut self, balance: f32) {
+    pub(super) fn set_balance(&mut self, balance: f32) {
         // The middle snaps, so centre is easy to find by hand.
         let balance = if balance.abs() < 0.08 { 0. } else { balance };
         self.settings.balance = balance.clamp(-1., 1.);
@@ -510,7 +533,11 @@ impl Player {
     }
 
     pub(crate) fn cycle_repeat(&mut self, cx: &mut Context<Self>) {
-        self.settings.repeat = self.settings.repeat.next();
+        self.set_repeat(self.settings.repeat.next(), cx);
+    }
+
+    pub(crate) fn set_repeat(&mut self, repeat: Repeat, cx: &mut Context<Self>) {
+        self.settings.repeat = repeat;
         self.save_settings();
         cx.notify();
     }
@@ -562,6 +589,7 @@ impl Player {
             match event {
                 Event::Loaded(info) => {
                     self.failures = 0;
+                    self.loading = None;
                     self.link = None;
                     self.learn(&info);
                 }
@@ -588,6 +616,7 @@ impl Player {
                         (Input::Stream(url), None) => format!("{url}: {}", error.reason()),
                     };
                     self.error = Some(name);
+                    self.loading = None;
                     self.link = None;
                     if let Some(track) = &self.track {
                         self.playlist.mark_failed(track.id, true);
@@ -621,6 +650,7 @@ impl Player {
                 self.playlist.heard(index);
                 self.take_current(Advance::TrackEnd);
                 // It is heard already, a station too.
+                self.loading = None;
                 self.link = None;
                 self.learn(info);
             }

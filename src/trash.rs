@@ -112,6 +112,32 @@ pub fn move_to_bin(files: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// Whether a file can go to the Recycle Bin at all: one on a network drive or
+/// a removable one would be deleted for good, after a question nobody sees
+/// when a program from outside asks (spec 8.1). Windows keeps a bin on its
+/// fixed drives only.
+#[cfg(windows)]
+pub fn recyclable(file: &std::path::Path) -> bool {
+    use std::path::Component;
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_FIXED: u32 = 3;
+    let Some(Component::Prefix(prefix)) = file.components().next() else {
+        return false;
+    };
+    let root: Vec<u16> = format!("{}\\", prefix.as_os_str().to_string_lossy())
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: `root` ends with a zero and outlives the call.
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_FIXED }
+}
+
+/// The Trash takes a file from any disk the user can write to.
+#[cfg(not(windows))]
+pub fn recyclable(_file: &std::path::Path) -> bool {
+    true
+}
+
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn move_to_bin(_files: &[PathBuf]) -> Result<()> {
     anyhow::bail!("this system has no bin Bitstream knows")
@@ -120,6 +146,16 @@ pub fn move_to_bin(_files: &[PathBuf]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn a_file_on_the_system_drive_can_go_to_the_bin_and_one_on_a_share_cannot() {
+        assert!(recyclable(&std::env::temp_dir().join("Obijmy.mp3")));
+        assert!(!recyclable(std::path::Path::new(
+            r"\\nas.example.com\music\Obijmy.mp3"
+        )));
+        assert!(!recyclable(std::path::Path::new("Obijmy.mp3")));
+    }
 
     #[test]
     fn the_question_names_how_many_files_go_and_where() {

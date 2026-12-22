@@ -30,6 +30,11 @@ pub const REMOVE_EXPLORER_MENU_ARG: &str = "--remove-explorer-menu";
 pub const REGISTER_FILE_TYPES_ARG: &str = "--register-file-types";
 /// The uninstaller takes the file types away.
 pub const REMOVE_FILE_TYPES_ARG: &str = "--remove-file-types";
+/// The installer puts the guide for AI agents into their folders, unless the
+/// user switched it off (spec 8.1, BS64).
+pub const REGISTER_SKILL_ARG: &str = "--register-skill";
+/// The uninstaller takes it away.
+pub const REMOVE_SKILL_ARG: &str = "--remove-skill";
 
 /// What this launch was asked for.
 #[derive(Debug, Default, PartialEq)]
@@ -39,6 +44,8 @@ pub struct Launch {
     pub remove_explorer_menu: bool,
     pub register_file_types: bool,
     pub remove_file_types: bool,
+    pub register_skill: bool,
+    pub remove_skill: bool,
     /// Files and folders named on the command line.
     pub open: Open,
 }
@@ -69,6 +76,8 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Launch {
             Some(REMOVE_EXPLORER_MENU_ARG) => launch.remove_explorer_menu = true,
             Some(REGISTER_FILE_TYPES_ARG) => launch.register_file_types = true,
             Some(REMOVE_FILE_TYPES_ARG) => launch.remove_file_types = true,
+            Some(REGISTER_SKILL_ARG) => launch.register_skill = true,
+            Some(REMOVE_SKILL_ARG) => launch.remove_skill = true,
             Some(switch) if switch.starts_with("--") => {}
             _ => launch.open.files.push(PathBuf::from(arg)),
         }
@@ -223,6 +232,8 @@ mod tests {
         assert!(args(&["--remove-explorer-menu"]).remove_explorer_menu);
         assert!(args(&["--register-file-types"]).register_file_types);
         assert!(args(&["--remove-file-types"]).remove_file_types);
+        assert!(args(&["--register-skill"]).register_skill);
+        assert!(args(&["--remove-skill"]).remove_skill);
         assert_eq!(args(&[]).open.files, Vec::<PathBuf>::new());
     }
 

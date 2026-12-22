@@ -12,7 +12,7 @@ pub mod reader;
 pub mod scan;
 pub mod store;
 
-pub use edit::{Added, CopyText, Deletion, Reveal, SortKey, natural_cmp};
+pub use edit::{Added, CopyText, Deletion, Reveal, SortKey, natural_cmp, search};
 
 use crate::media::TrackMeta;
 use serde::{Deserialize, Serialize};
@@ -607,6 +607,21 @@ impl Playlist {
                 self.queue.remove(at);
             } else {
                 self.queue.push(id);
+            }
+        }
+    }
+
+    /// Put these tracks into the queue, in this order, or take them out
+    /// (spec 8.1). A track queued already keeps its place.
+    pub fn set_queued(&mut self, ids: &[u64], on: bool) {
+        for &id in ids {
+            let at = self.queue.iter().position(|&queued| queued == id);
+            match (at, on) {
+                (None, true) => self.queue.push(id),
+                (Some(at), false) => {
+                    self.queue.remove(at);
+                }
+                _ => {}
             }
         }
     }
@@ -1286,5 +1301,20 @@ mod tests {
         assert_eq!(playlist.entries[1].meta.track, Some(7));
         assert!(!playlist.set_track_number(id, 7), "already there");
         assert!(!playlist.set_track_number(9_999, 3), "not in the playlist");
+    }
+
+    #[test]
+    fn tracks_go_into_the_queue_in_the_order_named_and_leave_it_by_name() {
+        let mut playlist = list(4);
+        let id = |playlist: &Playlist, i: usize| playlist.entries[i].id;
+        let (a, b, c) = (id(&playlist, 2), id(&playlist, 0), id(&playlist, 3));
+        playlist.set_queued(&[a, b], true);
+        playlist.set_queued(&[c, a], true);
+        assert_eq!(playlist.queue_number(a), Some(1), "queued already");
+        assert_eq!(playlist.queue_number(b), Some(2));
+        assert_eq!(playlist.queue_number(c), Some(3));
+        playlist.set_queued(&[b, id(&playlist, 1)], false);
+        assert_eq!(playlist.queue_number(b), None);
+        assert_eq!(playlist.queue_number(c), Some(2));
     }
 }

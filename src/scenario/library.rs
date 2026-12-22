@@ -149,6 +149,11 @@ impl Song {
             bit_depth: self.quality.and_then(|q| q.bits),
             channels: self.quality.map(|q| q.channels),
             format: self.quality.map(|q| q.format),
+            about: Some(crate::media::About {
+                genre: self.genre.clone(),
+                year: self.year.map(|year| year.to_string()),
+                bpm: None,
+            }),
         }
     }
 

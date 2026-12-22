@@ -14,10 +14,14 @@ use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 /// How long the playlist waits after a change before it is written.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
+/// How many files `fill_about` reads before it puts what they say into the
+/// list.
+const ABOUT_AT_ONCE: usize = 100;
 
 /// Where added tracks go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,7 +325,7 @@ impl Player {
         );
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             if answer.await == Ok(0) {
-                let _ = this.update(cx, |this, cx| this.delete_from_disk(deletion, cx));
+                let _ = this.update(cx, |this, cx| this.delete_from_disk(deletion, None, cx));
             }
         })
         .detach();
@@ -330,7 +334,12 @@ impl Player {
     /// Move the files to the bin and take their rows out of the list. A
     /// playing track among them stops first: its file is open. A file that is
     /// gone already just leaves the list.
-    fn delete_from_disk(&mut self, deletion: Deletion, cx: &mut Context<Self>) {
+    pub(crate) fn delete_from_disk(
+        &mut self,
+        deletion: Deletion,
+        told: Option<Sender<Result<usize, String>>>,
+        cx: &mut Context<Self>,
+    ) {
         let playing = self
             .track
             .as_ref()
@@ -344,6 +353,7 @@ impl Player {
             .filter(|file| file.exists())
             .collect();
         let ids = deletion.ids;
+        let to_bin = self.to_bin;
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let moved = cx
                 .background_spawn(async move {
@@ -351,17 +361,26 @@ impl Player {
                     if playing {
                         std::thread::sleep(Duration::from_millis(400));
                     }
-                    crate::trash::move_to_bin(&files)
+                    to_bin(&files)
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| match moved {
-                Ok(()) => this.edit_list(cx, |list| {
-                    list.remove_ids(&ids);
-                }),
-                Err(error) => {
-                    log::warn!("cannot move files to the bin: {error:#}");
-                    this.show_notice(crate::trash::failed(&error));
-                    cx.notify();
+            let _ = this.update(cx, |this, cx| {
+                let outcome = match moved {
+                    Ok(()) => {
+                        let mut removed = 0;
+                        this.edit_list(cx, |list| removed = list.remove_ids(&ids));
+                        Ok(removed)
+                    }
+                    Err(error) => {
+                        log::warn!("cannot move files to the bin: {error:#}");
+                        let line = crate::trash::failed(&error);
+                        this.show_notice(line.clone());
+                        cx.notify();
+                        Err(line)
+                    }
+                };
+                if let Some(told) = told {
+                    let _ = told.send(outcome);
                 }
             });
         })
@@ -369,7 +388,7 @@ impl Player {
     }
 
     /// Change the list, then show and save the result.
-    fn edit_list(&mut self, cx: &App, edit: impl FnOnce(&mut Playlist)) {
+    pub(crate) fn edit_list(&mut self, cx: &App, edit: impl FnOnce(&mut Playlist)) {
         edit(&mut self.playlist);
         self.refresh_view(cx);
         self.playlist_changed();
@@ -438,7 +457,24 @@ impl Player {
         insert: Insert,
         cx: &mut Context<Self>,
     ) {
+        self.add_paths_telling(paths, insert, None, false, cx);
+    }
+
+    /// The same, and `told` hears what the add came to once it is over
+    /// (spec 8.1). A `slow` add, told with `--slow`, puts the tracks in one
+    /// by one, so the eye follows them into the list.
+    pub(crate) fn add_paths_telling(
+        &mut self,
+        paths: Vec<PathBuf>,
+        insert: Insert,
+        told: Option<Sender<AddReport>>,
+        slow: bool,
+        cx: &mut Context<Self>,
+    ) {
         if paths.is_empty() {
+            if let Some(told) = told {
+                let _ = told.send(AddReport::default());
+            }
             return;
         }
         let progress = Arc::new(Progress::default());
@@ -457,15 +493,31 @@ impl Player {
                 let _ = sender.send(None);
             });
             let mut job = AddJob::new(insert);
+            job.told = told;
+            let mut walked = false;
+            // Slow: the tracks found so far, and when the next goes in.
+            let mut waiting = std::collections::VecDeque::new();
+            let mut found = 0;
+            let mut next = Instant::now();
             loop {
                 let mut portions = Vec::new();
-                let mut done = false;
                 for message in receiver.try_iter() {
                     match message {
+                        Some(portion) if slow => {
+                            found += portion.len();
+                            waiting.extend(portion);
+                        }
                         Some(portion) => portions.push(portion),
-                        None => done = true,
+                        None => walked = true,
                     }
                 }
+                if Instant::now() >= next
+                    && let Some(entry) = waiting.pop_front()
+                {
+                    portions.push(vec![entry]);
+                    next = Instant::now() + slow_step(found);
+                }
+                let done = walked && waiting.is_empty();
                 if !portions.is_empty() || done {
                     let _ = this.update(cx, |this, cx| {
                         for portion in portions {
@@ -525,6 +577,12 @@ impl Player {
                     _ => None,
                 };
                 let added = self.playlist.add(entries, at);
+                if job.first {
+                    job.first_id = added
+                        .first
+                        .and_then(|index| self.playlist.get(index))
+                        .map(Entry::id);
+                }
                 job.inserted += added.added;
                 job.old.extend(
                     added
@@ -545,6 +603,19 @@ impl Player {
     /// already are selected and brought into sight (spec 6, BS32).
     fn add_finished(&mut self, job: &AddJob, chosen: (Vec<PathBuf>, bool), cx: &mut Context<Self>) {
         self.adding = None;
+        if let Some(told) = &job.told {
+            let _ = told.send(AddReport {
+                added: if matches!(job.insert, Insert::Replace) && job.any {
+                    self.playlist.len()
+                } else if matches!(job.insert, Insert::Replace) {
+                    0
+                } else {
+                    job.inserted
+                },
+                already: job.old.len(),
+                first: job.first_id,
+            });
+        }
         if !job.any {
             let (paths, folder) = chosen;
             let replacing = matches!(job.insert, Insert::Replace);
@@ -561,6 +632,78 @@ impl Player {
             self.show_added(None, &selected, cx);
         } else {
             cx.notify();
+        }
+    }
+
+    /// A playlist saved before the player kept genre, year and BPM (spec 8.1):
+    /// they are read for its tracks in the background, with nothing said in
+    /// the window, and kept with the list. A file that is gone is asked again
+    /// at the next start.
+    pub(crate) fn fill_about(&mut self, cx: &mut Context<Self>) {
+        let files: Vec<(u64, PathBuf)> = self
+            .playlist
+            .entries()
+            .iter()
+            .filter(|entry| entry.meta.about.is_none() && !entry.unread)
+            .filter(|entry| entry.span.is_none() && entry.song.is_none())
+            .filter_map(|entry| Some((entry.id(), entry.location.file()?.to_path_buf())))
+            .collect();
+        if files.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            for some in files.chunks(ABOUT_AT_ONCE) {
+                let some = some.to_vec();
+                let read = cx
+                    .background_spawn(async move {
+                        some.into_iter()
+                            .filter_map(|(id, path)| Some((id, crate::media::about(&path)?)))
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                let kept = this.update(cx, |this, _| {
+                    for (id, about) in read {
+                        this.playlist.update_meta(id, |meta| {
+                            meta.about = Some(about);
+                            true
+                        });
+                    }
+                    this.playlist_changed();
+                });
+                if kept.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Count what is heard of the playing track, and keep the play once it is
+    /// one (spec 9, BS61).
+    pub(crate) fn keep_plays(&mut self, cx: &mut Context<Self>) {
+        let playing =
+            self.engine.status() == crate::audio::Status::Playing && self.loading.is_none();
+        let length = self.current_duration();
+        let Some(listening) = &mut self.listening else {
+            return;
+        };
+        if !listening.hear(playing, length, Instant::now()) {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        self.plays.add(&listening.key, now);
+        let path = self.plays_path.clone();
+        match self.plays.to_json() {
+            Ok(json) => cx
+                .background_spawn(async move {
+                    if let Err(e) = store::write(&path, &json) {
+                        log::warn!("cannot save the plays: {e:#}");
+                    }
+                })
+                .detach(),
+            Err(e) => log::warn!("cannot save the plays: {e:#}"),
         }
     }
 
@@ -785,7 +928,7 @@ impl Player {
         specs
     }
 
-    fn open_tag_window_for(
+    pub(super) fn open_tag_window_for(
         &mut self,
         specs: Vec<super::tag_window::Spec>,
         window: &mut Window,
@@ -982,6 +1125,7 @@ impl Player {
                         old.artist = meta.artist.clone();
                         old.album = meta.album.clone();
                         old.track = meta.track;
+                        old.about = meta.about.clone();
                         true
                     });
                     if let Some(track) = this.track.as_mut().filter(|track| track.id == id) {
@@ -1248,6 +1392,27 @@ pub(crate) struct AddJob {
     any: bool,
     /// The tracks the list had already, to select at the end.
     old: Vec<u64>,
+    /// The first track asked for, new or there already.
+    first_id: Option<u64>,
+    /// Who hears what the add came to.
+    told: Option<Sender<AddReport>>,
+}
+
+/// How long a slow add waits between two tracks: a second, or less when
+/// there are many, so a big folder is in within about ten seconds.
+fn slow_step(found: usize) -> Duration {
+    let found = u32::try_from(found.max(1)).unwrap_or(u32::MAX);
+    (Duration::from_secs(10) / found).clamp(Duration::from_millis(100), Duration::from_secs(1))
+}
+
+/// What an add came to (spec 8.1): how many tracks went in (all of the list
+/// for an opened playlist file), how many the list had already, and the
+/// first track asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AddReport {
+    pub added: usize,
+    pub already: usize,
+    pub first: Option<u64>,
 }
 
 impl AddJob {
@@ -1258,6 +1423,8 @@ impl AddJob {
             inserted: 0,
             any: false,
             old: Vec::new(),
+            first_id: None,
+            told: None,
         }
     }
 

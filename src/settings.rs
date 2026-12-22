@@ -142,6 +142,12 @@ pub struct Settings {
     /// The playlist section's height in design units, stretched by its
     /// bottom edge (spec 2).
     pub playlist_height: f32,
+    /// Settings, General: the guide AI agents read is in their folders
+    /// (spec 8.1, BS64).
+    pub tell_ai_agents: bool,
+    /// The version that last wrote the guide, so it is written once a
+    /// version.
+    pub skill_version: Option<String>,
 }
 
 /// The playlist section's height when first shown, and the lowest it goes:
@@ -176,6 +182,8 @@ impl Default for Settings {
             show_equalizer: false,
             show_playlist: true,
             playlist_height: PLAYLIST_HEIGHT,
+            tell_ai_agents: true,
+            skill_version: None,
         }
     }
 }
