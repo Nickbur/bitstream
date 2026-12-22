@@ -26,6 +26,7 @@ mod lookup;
 mod media;
 mod placement;
 mod playlist;
+mod plays;
 mod reopen;
 mod resume;
 mod reveal;
@@ -34,6 +35,7 @@ mod scenario;
 #[cfg(all(test, windows))]
 mod scratch_registry;
 mod settings;
+mod skill;
 mod system_media;
 mod tags;
 mod text;
@@ -60,11 +62,15 @@ use system_media::SystemMedia;
 use tray_icon::TrayIconEvent;
 use tray_icon::menu::MenuEvent;
 use ui::card::{self, Card, CardText};
+use ui::from_outside::Callers;
 use ui::{Player, platform, theme};
 use window_frame::{Frame, Opening};
 
 /// How long `--quit` waits.
 const QUIT_WAIT: Duration = Duration::from_secs(20);
+/// How long the player waits to quit when a caller asks: its answer goes
+/// out first.
+const QUIT_AFTER_ANSWER: Duration = Duration::from_millis(300);
 
 /// How often the main loop looks at the tray, the hotkeys, the media keys, a
 /// second launch and `--quit`, while the tray icon stands still.
@@ -346,6 +352,24 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    // The guide for AI agents, for the installer and the uninstaller
+    // (spec 8.1, BS64).
+    if launch.register_skill || launch.remove_skill {
+        let dirs = config::project_dirs()?;
+        let settings_path = config::settings_path(&config::data_dir(&dirs)?);
+        if let (Some(home), Some(program)) = (outside::skill::home(), skill::program()) {
+            if launch.remove_skill {
+                skill::put(false, &home, &program)?;
+            } else {
+                let mut settings = Settings::load(&settings_path);
+                skill::keep(&mut settings, &home, &program, true);
+                settings.save(&settings_path)?;
+            }
+        }
+        if !(launch.remove_file_types || launch.remove_explorer_menu) {
+            return Ok(());
+        }
+    }
     if launch.remove_file_types || launch.remove_explorer_menu {
         #[cfg(windows)]
         {
@@ -407,8 +431,27 @@ fn main() -> Result<()> {
     if !ffmpeg.is_lgpl() {
         log::error!("this FFmpeg build is not LGPL: {}", ffmpeg.configuration);
     }
+    // Commands from agents, scripts and other programs (spec 8.1). Without
+    // the channel the player works as ever, only out of their reach.
+    let door = if config::sandboxed() {
+        None
+    } else {
+        outside::Door::open(commands::APP.id)
+            .inspect_err(|e| log::error!("cannot take commands from outside: {e}"))
+            .ok()
+    };
     let settings_path = config::settings_path(&data_dir);
-    let settings = Settings::load(&settings_path);
+    let mut settings = Settings::load(&settings_path);
+    // A copy that no installer set up writes the guide for AI agents on its
+    // first start; a debug build or a scenario never does.
+    if !cfg!(debug_assertions)
+        && !config::sandboxed()
+        && let (Some(home), Some(program)) = (outside::skill::home(), skill::program())
+        && skill::keep(&mut settings, &home, &program, false)
+        && let Err(e) = settings.save(&settings_path)
+    {
+        log::warn!("cannot save the settings: {e:#}");
+    }
 
     // The launch check (spec 12), only with its switch on.
     if settings.update_check {
@@ -537,6 +580,9 @@ fn main() -> Result<()> {
         cx.spawn(async move |cx: &mut AsyncApp| {
             let mut started = false;
             let mut outside = Outside::default();
+            let mut callers = Callers::default();
+            // A caller asked the player to quit: after its answer is out.
+            let mut quit_at: Option<Instant> = None;
             loop {
                 let wait = if outside.animating { tray::FRAME } else { POLL };
                 cx.background_executor().timer(wait).await;
@@ -557,13 +603,23 @@ fn main() -> Result<()> {
                 {
                     outside.batch.push(open, now);
                 }
-                if requests.quit {
+                if requests.quit || quit_at.is_some_and(|at| Instant::now() >= at) {
                     cx.update(|cx| cx.quit());
                     break;
                 }
                 let Some((handle, player)) = window_slot.borrow().clone() else {
                     continue;
                 };
+                let calls = door.as_ref().map_or_else(Vec::new, outside::Door::calls);
+                let wants = handle
+                    .update(cx, |_, window, cx| {
+                        player.update(cx, |player, cx| callers.serve(calls, player, window, cx))
+                    })
+                    .unwrap_or_default();
+                requests.show |= wants.show;
+                if wants.quit {
+                    quit_at = Some(Instant::now() + QUIT_AFTER_ANSWER);
+                }
                 if requests.show {
                     match handle.update(cx, |_, window, cx| {
                         platform::show_window(window, cx);

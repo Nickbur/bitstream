@@ -1,0 +1,22 @@
+[package]
+name = "bitstream-do"
+version.workspace = true
+edition = "2024"
+description = "What Bitstream can be told from outside, and the console program that tells it."
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "commands"
+
+[[bin]]
+name = "bitstream-do"
+path = "src/main.rs"
+
+[lints.clippy]
+allow_attributes_without_reason = "deny"
+
+[dependencies]
+outside = { path = "../outside" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"

@@ -11,6 +11,7 @@ pub mod card;
 pub mod controls;
 pub mod display;
 pub mod equalizer;
+pub mod from_outside;
 pub mod integration;
 pub mod live;
 pub mod platform;
@@ -299,6 +300,13 @@ pub struct Player {
     /// A station being connected, or connected again after it dropped: the
     /// title says so until its sound comes.
     pub(crate) link: Option<Link>,
+    /// How often and when each track played, and how much of the current one
+    /// was heard; a station isn't counted (spec 9, BS61).
+    pub(crate) plays: crate::plays::Plays,
+    pub(crate) plays_path: PathBuf,
+    pub(crate) listening: Option<crate::plays::Listening>,
+    /// The track the engine was given and has neither opened nor refused.
+    pub(crate) loading: Option<from_outside::Loading>,
     /// The track the engine was last told comes next, so it is told again
     /// only when that changes; none until it is told after a track starts.
     pub(crate) next_sent: Option<Option<crate::audio::Track>>,
@@ -383,6 +391,18 @@ pub struct Player {
     /// Opens folders in the file manager; the tests put their own here so
     /// no window opens on the screen.
     pub(crate) reveal: fn(&[crate::playlist::Reveal]),
+    /// The home folder the guide for AI agents goes into; a test gives its
+    /// own (spec 8.1).
+    pub(crate) home: Option<PathBuf>,
+    /// What "find-info" found from outside, numbered from 1 for "set-tags
+    /// --found" (spec 8.1); kept until the player quits.
+    pub(crate) found: Vec<crate::lookup::musicbrainz::Candidate>,
+    /// Where "update" asks from outside: the release feed; a test puts its
+    /// own server here.
+    pub(crate) update_feed: crate::update::Feed,
+    /// Moves files to the Recycle Bin; the tests put their own here, so
+    /// nothing of theirs lands in the user's bin.
+    pub(crate) to_bin: fn(&[PathBuf]) -> anyhow::Result<()>,
     /// Writes one file's tags; a test puts its own here.
     pub(crate) write_tags: crate::tags::Writer,
     /// Edits of files that were playing when Save came: written when the

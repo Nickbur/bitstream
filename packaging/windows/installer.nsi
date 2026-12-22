@@ -545,6 +545,10 @@ Section Install
   ; same run moves an Explorer menu the user turned on to this copy.
   ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --register-file-types'
 
+  ; Bitstream: the guide AI agents read (spec 8.1), into their folders in the
+  ; user's home, unless the user switched it off in Settings.
+  ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --register-skill'
+
   ; Register deep links
   {{#each deep_link_protocols as |protocol| ~}}
     WriteRegStr SHCTX "Software\Classes\\{{protocol}}" "URL Protocol" ""
@@ -644,15 +648,15 @@ Section Uninstall
   ${EndIf}
 
   ; Bitstream: a real uninstall takes away the file types the installer
-  ; registered and the Explorer menu entries Settings, File types may have
-  ; added; they would point at a program that is gone. An old version making
+  ; registered, the Explorer menu entries Settings, File types may have added
+  ; and the guide for AI agents; they would point at a program that is gone. An old version making
   ; way for a new one (/UPDATE) leaves both: the new installer registers the
   ; types again and moves the menu to its own copy, so the user's choices stay.
   ClearErrors
   ${GetOptions} $CMDLINE "/UPDATE" $R0
   ${If} ${Errors}
   ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-    ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --remove-file-types --remove-explorer-menu'
+    ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --remove-file-types --remove-explorer-menu --remove-skill'
   ${EndIf}
 
   !insertmacro CheckIfAppIsRunning

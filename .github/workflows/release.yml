@@ -102,16 +102,18 @@ jobs:
 
             # Windows signing goes through SignPath (free for open source).
             # Without its token the release ships unsigned.
-            - name: Upload the executable for signing
+            - name: Upload the executables for signing
               if: env.SIGNPATH_API_TOKEN != ''
               id: unsigned-exe
               uses: actions/upload-artifact@v7
               with:
                   name: unsigned-exe
-                  path: target/release/bitstream.exe
+                  path: |
+                      target/release/bitstream.exe
+                      target/release/bitstream-do.exe
                   if-no-files-found: error
 
-            - name: Sign the executable
+            - name: Sign the executables
               if: env.SIGNPATH_API_TOKEN != ''
               uses: signpath/github-action-submit-signing-request@v3
               with:
@@ -164,7 +166,7 @@ jobs:
             - name: Portable ZIP
               shell: pwsh
               run: |
-                  $files = @("target/release/bitstream.exe", "assets/soundfont/GeneralUser-GS.sf3", "LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-NOTICES", "NATIVE-NOTICES") + (Get-ChildItem target/package/windows).FullName
+                  $files = @("target/release/bitstream.exe", "target/release/bitstream-do.exe", "assets/soundfont/GeneralUser-GS.sf3", "LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-NOTICES", "NATIVE-NOTICES") + (Get-ChildItem target/package/windows).FullName
                   Compress-Archive -Path $files -DestinationPath dist/Bitstream-win-x64-portable.zip
 
             # The in-app updater only installs a download whose signature

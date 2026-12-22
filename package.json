@@ -8,7 +8,7 @@
     "scripts": {
         "serve": "cargo run",
         "fix": "prettier --write --log-level warn . && cargo fmt --all && cargo clippy --fix --allow-dirty --allow-staged --all-targets",
-        "build": "prettier --check . && node scripts/unslop-check.mjs && cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo deny check licenses bans sources && vitest run && cargo llvm-cov clean --workspace && cargo llvm-cov --release --no-report && cargo llvm-cov report --release --json --summary-only --output-path target/llvm-cov-summary.json && node scripts/coverage-check.mjs target/llvm-cov-summary.json && cargo build --release",
+        "build": "prettier --check . && node scripts/unslop-check.mjs && cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo deny check licenses bans sources && vitest run && cargo llvm-cov clean --workspace && cargo llvm-cov --workspace --release --no-report && cargo llvm-cov report --workspace --release --json --summary-only --output-path target/llvm-cov-summary.json && node scripts/coverage-check.mjs target/llvm-cov-summary.json && cargo build --release",
         "re-install-deps": "cargo clean && cargo build",
         "license-check": "cargo about generate about.hbs > THIRD-PARTY-NOTICES",
         "prepare": "husky || exit 0"

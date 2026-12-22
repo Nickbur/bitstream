@@ -6,8 +6,10 @@
 //! stream info replaces the properties once a track plays (spec 3).
 
 use crate::audio::{Probe, SongTags, StreamInfo};
+use lofty::config::ParseOptions;
 use lofty::file::FileType;
 use lofty::prelude::*;
+use lofty::tag::{ItemKey, Tag};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -60,6 +62,20 @@ impl<'de> Deserialize<'de> for Format {
     }
 }
 
+/// What a caller from outside can choose music by and the window doesn't
+/// show (spec 8.1).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct About {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
+    /// As the file has it: "2008" or "2008-06-03".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub year: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bpm: Option<u32>,
+}
+
 /// Tags and stream properties of one file. Every field may be missing.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -77,6 +93,10 @@ pub struct TrackMeta {
     pub bit_depth: Option<u8>,
     pub channels: Option<u8>,
     pub format: Option<Format>,
+    /// None when the file was never asked: a playlist saved before the
+    /// player kept it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub about: Option<About>,
 }
 
 /// The stream info's format for lofty's file type. An MPEG-4 file holds AAC
@@ -149,6 +169,11 @@ fn from_probe(probe: &Probe) -> TrackMeta {
         title: probe_tag(probe, "title"),
         album: probe_tag(probe, "album"),
         track: probe_tag(probe, "track").and_then(|track| numbered(&track).0),
+        about: Some(About {
+            genre: probe_tag(probe, "genre"),
+            year: probe_tag(probe, "date").or_else(|| probe_tag(probe, "year")),
+            bpm: None,
+        }),
         ..TrackMeta::default()
     };
     with_stream(&meta, &probe.info)
@@ -272,7 +297,47 @@ fn read_tags(path: &Path) -> TrackMeta {
         bit_depth,
         channels: properties.channels().filter(|&c| c > 0),
         format: Some(format_of(file.file_type(), bit_depth)),
+        about: Some(tag.map(about_of).unwrap_or_default()),
     }
+}
+
+fn about_of(tag: &Tag) -> About {
+    let text = |keys: &[ItemKey]| {
+        keys.iter()
+            .find_map(|&key| clean(tag.get_string(key).map(std::borrow::Cow::Borrowed)))
+    };
+    About {
+        genre: text(&[ItemKey::Genre]),
+        year: text(&[ItemKey::RecordingDate, ItemKey::Year]),
+        // "128" or "127.94".
+        bpm: text(&[ItemKey::IntegerBpm, ItemKey::Bpm])
+            .and_then(|bpm| bpm.parse::<f64>().ok())
+            .map(|bpm| bpm.round() as u32)
+            .filter(|&bpm| bpm > 0),
+    }
+}
+
+/// Only what [`About`] holds, for a track whose other tags the playlist has:
+/// faster than [`read`], since neither the sound nor the cover is looked at.
+/// None when the file is gone, so it is asked again another time.
+pub fn about(path: &Path) -> Option<About> {
+    if !path.exists() {
+        return None;
+    }
+    let options = ParseOptions::new()
+        .read_properties(false)
+        .read_cover_art(false);
+    let file = lofty::probe::Probe::open(path)
+        .and_then(|probe| Ok(probe.options(options).guess_file_type()?))
+        .and_then(lofty::probe::Probe::read);
+    Some(match file {
+        Ok(file) => file
+            .primary_tag()
+            .or_else(|| file.first_tag())
+            .map(about_of)
+            .unwrap_or_default(),
+        Err(_) => read(path).about.unwrap_or_default(),
+    })
 }
 
 #[cfg(test)]

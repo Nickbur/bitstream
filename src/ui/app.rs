@@ -90,7 +90,7 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 /// The window's keys (spec 7). On macOS the Ctrl combinations use Cmd.
-fn window_bindings() -> Vec<KeyBinding> {
+pub(super) fn window_bindings() -> Vec<KeyBinding> {
     let mut bindings = vec![
         KeyBinding::new("z", Previous, Some(KEY_CONTEXT)),
         KeyBinding::new("x", Play, Some(KEY_CONTEXT)),
@@ -287,6 +287,7 @@ impl Player {
 
         let playlist_path = crate::config::playlist_path(&data_dir);
         let eq_path = crate::config::equalizer_path(&data_dir);
+        let plays_path = crate::config::plays_path(&data_dir);
         let mut playlist = Playlist::default();
         let (entries, round) = store::load_with_round(&playlist_path);
         playlist.append(entries);
@@ -343,6 +344,10 @@ impl Player {
             error: None,
             stream_title: None,
             link: None,
+            plays: crate::plays::Plays::load(&plays_path),
+            plays_path,
+            listening: None,
+            loading: None,
             next_sent: None,
             shuffle_draw: fastrand::u64(..),
             analyzer: Analyzer::new(),
@@ -362,6 +367,10 @@ impl Player {
             lookup_covers: None,
             seek_hold: None,
             reveal: crate::reveal::show,
+            home: outside::skill::home(),
+            found: Vec::new(),
+            update_feed: crate::update::Feed::official(),
+            to_bin: crate::trash::move_to_bin,
             write_tags: crate::tags::write,
             pending_tags: Vec::new(),
             tags_retry_at: None,
@@ -388,12 +397,14 @@ impl Player {
             player.resume_last();
         }
         player.open(open, cx);
+        player.fill_about(cx);
         player
     }
 
     fn tick(&mut self, check_motion: bool, cx: &mut Context<Self>) {
         self.take_engine_events(cx);
         self.send_equalizer();
+        self.keep_plays(cx);
         // Playing a track moves the shuffle round on: saved with the list
         // (spec 3, BS32).
         if self.playlist.take_round_change() {

@@ -55,7 +55,7 @@ pub fn window_size(scale: u16) -> Size<Pixels> {
 const SEVERAL: &str = "Several values";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Field {
+pub(super) enum Field {
     Track,
     Disc,
     Bpm,
@@ -72,7 +72,7 @@ enum Field {
 }
 
 impl Field {
-    const ALL: [Field; 13] = [
+    pub(super) const ALL: [Field; 13] = [
         Field::Track,
         Field::Disc,
         Field::Bpm,
@@ -106,6 +106,69 @@ impl Field {
         }
     }
 
+    /// How a command names it (spec 8.1), as `commands::TAGS` does.
+    pub(super) fn id(self) -> &'static str {
+        match self {
+            Field::Track => "track",
+            Field::Disc => "disc",
+            Field::Bpm => "bpm",
+            Field::Title => "title",
+            Field::Artist => "artist",
+            Field::Album => "album",
+            Field::AlbumArtist => "album-artist",
+            Field::Year => "year",
+            Field::Genre => "genre",
+            Field::Comment => "comment",
+            Field::Composer => "composer",
+            Field::Publisher => "publisher",
+            Field::Lyrics => "lyrics",
+        }
+    }
+
+    pub(super) fn from_id(id: &str) -> Option<Field> {
+        Field::ALL.into_iter().find(|field| field.id() == id)
+    }
+
+    /// Take what `from` does to the field into `to`.
+    pub(super) fn copy_change(self, from: &Edit, to: &mut Edit) {
+        match self {
+            Field::Track => to.track = from.track.clone(),
+            Field::Disc => to.disc = from.disc.clone(),
+            Field::Bpm => to.bpm = from.bpm.clone(),
+            Field::Title => to.title = from.title.clone(),
+            Field::Artist => to.artist = from.artist.clone(),
+            Field::Album => to.album = from.album.clone(),
+            Field::AlbumArtist => to.album_artist = from.album_artist.clone(),
+            Field::Year => to.year = from.year.clone(),
+            Field::Genre => to.genre = from.genre.clone(),
+            Field::Comment => to.comment = from.comment.clone(),
+            Field::Composer => to.composer = from.composer.clone(),
+            Field::Publisher => to.publisher = from.publisher.clone(),
+            Field::Lyrics => to.lyrics = from.lyrics.clone(),
+        }
+    }
+
+    /// Whether `edit` sets or clears it.
+    pub(super) fn is_changed_by(self, edit: &Edit) -> bool {
+        let text = |change: &Change<String>| *change != Change::Keep;
+        let number = |change: &Change<u32>| *change != Change::Keep;
+        match self {
+            Field::Track => number(&edit.track),
+            Field::Disc => number(&edit.disc),
+            Field::Bpm => number(&edit.bpm),
+            Field::Title => text(&edit.title),
+            Field::Artist => text(&edit.artist),
+            Field::Album => text(&edit.album),
+            Field::AlbumArtist => text(&edit.album_artist),
+            Field::Year => text(&edit.year),
+            Field::Genre => text(&edit.genre),
+            Field::Comment => text(&edit.comment),
+            Field::Composer => text(&edit.composer),
+            Field::Publisher => text(&edit.publisher),
+            Field::Lyrics => text(&edit.lyrics),
+        }
+    }
+
     /// The field's lines in the box: the long texts take several.
     fn rows(self) -> usize {
         match self {
@@ -116,7 +179,7 @@ impl Field {
     }
 
     /// The field's value in what a file says.
-    fn of(self, fields: &Fields) -> Option<String> {
+    pub(super) fn of(self, fields: &Fields) -> Option<String> {
         let number = |n: Option<u32>| n.map(|n| n.to_string());
         match self {
             Field::Track => number(fields.track),
@@ -136,7 +199,7 @@ impl Field {
     }
 
     /// Put what was typed into the edit: empty clears the field.
-    fn put(self, edit: &mut Edit, text: &str) -> Result<(), String> {
+    pub(super) fn put(self, edit: &mut Edit, text: &str) -> Result<(), String> {
         let text_change = |text: &str| {
             let text = text.trim_end();
             if text.trim().is_empty() {
@@ -286,6 +349,42 @@ fn load(spec: Spec) -> Target {
         gone,
         gain,
     }
+}
+
+/// What "tags" tells about one track (spec 8.1): every field the file has,
+/// whether it has a cover, and the properties File info shows on its right.
+/// With `cover_to` the cover goes into that file too; why it didn't, if not.
+pub(super) fn describe(spec: Spec, cover_to: Option<&std::path::Path>) -> serde_json::Value {
+    let target = load(spec);
+    let mut told = serde_json::Map::new();
+    told.insert("id".into(), format!("t{}", target.id).into());
+    for field in Field::ALL {
+        if let Some(value) = field.of(&target.fields) {
+            told.insert(field.id().into(), value.into());
+        }
+    }
+    told.insert("cover".into(), target.fields.cover.is_some().into());
+    for (label, value) in side_rows(std::slice::from_ref(&target)) {
+        let key = label.to_lowercase().replace(' ', "-");
+        told.insert(key, value.into());
+    }
+    if let Some(why) = &target.refusal {
+        told.insert("can't-be-edited".into(), why.as_str().into());
+    }
+    if let Some(path) = cover_to {
+        let saved = match &target.fields.cover {
+            Some(cover) => std::fs::write(path, &cover.data)
+                .map(|()| path.to_string_lossy().into_owned())
+                .map_err(|e| format!("Couldn't write {}: {e}", path.display())),
+            None => Err("The track has no cover.".to_string()),
+        };
+        let (key, value) = match saved {
+            Ok(file) => ("cover-saved-to", file),
+            Err(why) => ("cover-not-saved", why),
+        };
+        told.insert(key.into(), value.into());
+    }
+    serde_json::Value::Object(told)
 }
 
 /// The ReplayGain values a file carries: track, album.

@@ -88,6 +88,39 @@ playlist and plays it, so a stray click never wipes your list. On Windows, Explo
 and "Add to Bitstream" (under "Show more options" on Windows 11). `bitstream file.mp3` on the command line does the same as
 a double click.
 
+## Control from other programs and AI agents
+
+`bitstream-do`, a small console program next to the player, gives the player commands from a terminal, a script or an
+AI agent, and answers each with one line of JSON. Everything the window can do has a command:
+
+```bash
+bitstream-do state                                   # what plays, and how the player is set
+bitstream-do next
+bitstream-do volume 35
+bitstream-do list --genre jazz --order last-played --count 20
+bitstream-do add "D:/Music/Gloria" --play
+bitstream-do set-tags 12 --year 2003 --genre Rock
+bitstream-do preset load Rock
+bitstream-do help                                    # every command, its options and examples
+```
+
+A player that isn't running starts hidden in the tray. The window stays where it is unless a command says `show`, or
+carries `--show`; with `--slow` each change happens before your eyes, the sliders moving to their values. Long work, like
+adding a big folder or looking tracks up online, can run with `--no-wait`, and `bitstream-do job <number>` tells how it
+went.
+
+AI agents find Bitstream on their own: the installer puts a short guide into the folder that Codex, Gemini CLI and other
+agents read (`~/.agents/skills/bitstream`) and into Claude Code's (`~/.claude/skills/bitstream`). Ask such an agent for
+"something calm I haven't heard in a while" and it picks from your playlist. Chats without a terminal, such as Claude
+Desktop, connect to the same commands over MCP: add a server that runs `bitstream-do mcp`. Settings, General, "Tell AI
+agents about Bitstream" takes the guide away again.
+
+The player keeps how many times each track played and when it last did, on this computer only, so "not heard in a while"
+has an answer. The count begins when this version is installed.
+
+An agent that controls Bitstream can do everything you can, delete files included: they go to the Recycle Bin (the Trash
+on a Mac). A cloud AI receives what it asks the player for, such as track names, paths and what you play.
+
 ## What it doesn't do
 
 SID files, audio CDs and files with DRM are not supported. There are no skins and no media library, because the playlist
@@ -109,6 +142,8 @@ and your folders are the library. Bitstream has one dark theme and speaks Englis
   `%APPDATA%\burakov\Bitstream\data` on Windows, `~/Library/Application Support/net.burakov.Bitstream` on macOS. About in
   Settings opens it.
 - `bitstream.log` in the same folder is rotated at 1 MB.
+- `plays.json` in the same folder keeps how many times each track played and when. It never leaves the computer unless
+  you ask an AI agent about it, which then receives what it asked for.
 
 ## Install
 

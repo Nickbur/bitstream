@@ -52,6 +52,8 @@ pub enum Change {
     Resume(bool),
     Vis(VisSettings),
     UpdateCheck(bool),
+    /// The guide for AI agents (spec 8.1, BS64).
+    TellAiAgents(bool),
     /// A global hotkey set in Keyboard, or cleared (spec 7, BS29).
     Hotkey(Action, Option<HotKey>),
     ResetHotkeys,
@@ -90,6 +92,19 @@ pub const ITEMS: &[Item] = &[
         id: "launch-at-login",
         title: "Launch at login",
         keywords: &["startup", "autostart", "boot", "sign in"],
+    },
+    Item {
+        id: "tell-ai-agents",
+        title: "Tell AI agents about Bitstream",
+        keywords: &[
+            "ai",
+            "agent",
+            "claude",
+            "codex",
+            "skill",
+            "mcp",
+            "assistant",
+        ],
     },
     Item {
         id: "output-device",
@@ -723,6 +738,22 @@ impl SettingsWindow {
                     ),
                 )
                 .description(autostart_description),
+                item(
+                    "tell-ai-agents",
+                    SettingField::switch(
+                        {
+                            let player = player.clone();
+                            move |cx| player.read(cx).settings.tell_ai_agents
+                        },
+                        {
+                            let player = player.clone();
+                            move |on, cx| Self::change(&player, Change::TellAiAgents(on), cx)
+                        },
+                    ),
+                )
+                .description(
+                    "Puts a short guide where AI agents look for one (.agents and .claude in your home folder), so they know how to control the player. Off takes it away.",
+                ),
             ]),
         )
     }

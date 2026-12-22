@@ -199,11 +199,20 @@ impl Playlist {
     /// a song's file the file's other songs, and a station has no file, so
     /// they stay; with nothing else selected the menu item is greyed.
     pub fn deletion(&self) -> Deletion {
+        self.deletion_where(|entry| entry.selected)
+    }
+
+    /// The same for the tracks with these ids (spec 8.1).
+    pub fn deletion_of(&self, ids: &[u64]) -> Deletion {
+        self.deletion_where(|entry| ids.contains(&entry.id))
+    }
+
+    fn deletion_where(&self, taken: impl Fn(&Entry) -> bool) -> Deletion {
         let mut deletion = Deletion::default();
         for entry in self
             .entries
             .iter()
-            .filter(|entry| entry.selected && entry.span.is_none() && entry.song.is_none())
+            .filter(|entry| taken(entry) && entry.span.is_none() && entry.song.is_none())
         {
             if let Location::File(path) = &entry.location {
                 deletion.ids.push(entry.id);
@@ -301,8 +310,21 @@ impl Playlist {
     /// its audio file. A file that is gone opens its folder when that is
     /// still there; with the folder gone too, its name is listed.
     pub fn reveal_plan(&self, exists: impl Fn(&Path) -> bool) -> RevealPlan {
+        self.reveal_plan_where(|entry| entry.selected, exists)
+    }
+
+    /// The same for the tracks with these ids (spec 8.1).
+    pub fn reveal_plan_of(&self, ids: &[u64], exists: impl Fn(&Path) -> bool) -> RevealPlan {
+        self.reveal_plan_where(|entry| ids.contains(&entry.id), exists)
+    }
+
+    fn reveal_plan_where(
+        &self,
+        taken: impl Fn(&Entry) -> bool,
+        exists: impl Fn(&Path) -> bool,
+    ) -> RevealPlan {
         let mut plan = RevealPlan::default();
-        for entry in self.entries.iter().filter(|entry| entry.selected) {
+        for entry in self.entries.iter().filter(|entry| taken(entry)) {
             let Some(file) = entry.location.file() else {
                 continue;
             };
@@ -380,14 +402,23 @@ impl Playlist {
     /// Move the selected tracks, in their order, to just before the entry at
     /// `before` (the end of the list when past it), as dragging rows does.
     pub fn move_selected(&mut self, before: usize) {
+        self.move_where(|entry| entry.selected, before);
+    }
+
+    /// The same for the tracks with these ids (spec 8.1).
+    pub fn move_ids(&mut self, ids: &[u64], before: usize) {
+        self.move_where(|entry| ids.contains(&entry.id), before);
+    }
+
+    fn move_where(&mut self, moved: impl Fn(&Entry) -> bool, before: usize) {
         let before = before.min(self.entries.len());
         let at = self.entries[..before]
             .iter()
-            .filter(|entry| !entry.selected)
+            .filter(|entry| !moved(entry))
             .count();
         let (mut moved, mut rest): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut self.entries)
             .into_iter()
-            .partition(|entry| entry.selected);
+            .partition(|entry| moved(entry));
         let tail = rest.split_off(at);
         rest.append(&mut moved);
         rest.extend(tail);
@@ -1220,5 +1251,23 @@ mod tests {
             playlist.entries()[4].selected,
             "the selection moved with its row"
         );
+    }
+
+    #[test]
+    fn tracks_named_by_id_move_go_to_the_bin_and_are_shown_like_the_selected_ones() {
+        let mut playlist = list(5);
+        let ids: Vec<u64> = playlist.entries().iter().map(Entry::id).collect();
+        playlist.move_ids(&[ids[3], ids[0]], 2);
+        assert_eq!(names(&playlist), ["01", "00", "03", "02", "04"]);
+        playlist.move_ids(&[ids[1]], usize::MAX);
+        assert_eq!(names(&playlist), ["00", "03", "02", "04", "01"]);
+        let deletion = playlist.deletion_of(&[ids[2], ids[4]]);
+        assert_eq!(deletion.ids, [ids[2], ids[4]]);
+        assert_eq!(deletion.files.len(), 2);
+        assert!(playlist.deletion().ids.is_empty(), "nothing is selected");
+        let plan = playlist.reveal_plan_of(&[ids[2]], |_| true);
+        assert_eq!(plan.folders.len(), 1);
+        assert_eq!(plan.folders[0].files, [PathBuf::from("D:/Music/02.flac")]);
+        assert_eq!(playlist.reveal_plan(|_| true), RevealPlan::default());
     }
 }

@@ -107,7 +107,7 @@ pub fn load_with_round(path: &Path) -> (Vec<Entry>, Round) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::Format;
+    use crate::media::{About, Format};
     use std::path::PathBuf;
 
     fn temp_file(name: &str) -> PathBuf {
@@ -132,6 +132,11 @@ mod tests {
                 bit_depth: Some(16),
                 channels: Some(2),
                 format: Some(Format::Flac),
+                about: Some(About {
+                    genre: Some("Rock".into()),
+                    year: Some("2003".into()),
+                    bpm: Some(92),
+                }),
             },
         );
         cue.span = Some(Span {
@@ -171,6 +176,11 @@ mod tests {
         assert_eq!(back.len(), 4);
         assert_eq!(back[0].meta.title.as_deref(), Some("Druh"));
         assert_eq!(back[0].meta.format, Some(Format::Flac));
+        assert_eq!(
+            back[0].meta.about.as_ref().and_then(|about| about.bpm),
+            Some(92)
+        );
+        assert_eq!(back[1].meta.about, None, "a file never asked");
         assert_eq!(back[0].span.unwrap().number, 2);
         assert_eq!(back[0].sheet, Some(PathBuf::from("D:/Rips/Gloria.cue")));
         assert_eq!(back[1].meta.format, Some(Format::Other("Opus")));
