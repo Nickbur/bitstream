@@ -661,6 +661,12 @@ fn settings_are_told_and_set_by_name() {
         .filter_map(|setting| setting["setting"].as_str())
         .collect();
     assert_eq!(names.len(), commands::SETTINGS.len());
+    // A hotkey is told the way its platform spells it, as Settings shows it.
+    let ctrl_alt_s = if cfg!(target_os = "macos") {
+        "Control+Option+S"
+    } else {
+        "Ctrl+Alt+S"
+    };
     for (line, key, value) in [
         ("set always-on-top on", "always-on-top", "on"),
         ("set scale 125", "scale", "125"),
@@ -688,7 +694,7 @@ fn settings_are_told_and_set_by_name() {
             "solid",
         ),
         ("set update-check on", "update-check", "on"),
-        ("set hotkey-stop Ctrl+Alt+S", "hotkey-stop", "Ctrl+Alt+S"),
+        ("set hotkey-stop Ctrl+Alt+S", "hotkey-stop", ctrl_alt_s),
         ("set hotkey-stop none", "hotkey-stop", "none"),
         ("set track-card always", "track-card", "always"),
         ("set track-card off", "track-card", "off"),
@@ -728,7 +734,12 @@ fn settings_are_told_and_set_by_name() {
         failed(&mut window, "set hotkey-next Ctrl+Alt+Nothing").starts_with("hotkey-next can be")
     );
     assert!(failed(&mut window, "set hotkey-stop Shift+Alt+B").contains("Previous"));
-    assert!(failed(&mut window, "set hotkey-stop Shift+S").contains("Ctrl"));
+    let add_modifier = if cfg!(target_os = "macos") {
+        "Add Cmd, Option or Control"
+    } else {
+        "Add Ctrl, Alt or Win"
+    };
+    assert!(failed(&mut window, "set hotkey-stop Shift+S").contains(add_modifier));
     assert!(failed(&mut window, "set clock soon").starts_with("clock can be"));
     assert!(failed(&mut window, "set visualization loud").starts_with("visualization can be"));
     for (line, name) in [
@@ -828,7 +839,11 @@ fn the_window_shows_hides_and_quits_on_request() {
     let hidden = done(&mut window, "hide equalizer");
     assert_eq!(hidden["equalizer"], false);
     assert_eq!(done(&mut window, "hide playlist")["playlist"], false);
-    assert_eq!(done(&mut window, "hide")["window"], "hidden");
+    // On macOS "hide" hides the whole app, which GPUI's test platform can't
+    // do: there it is tried on the real one, like "minimize".
+    if !cfg!(target_os = "macos") {
+        assert_eq!(done(&mut window, "hide")["window"], "hidden");
+    }
     // GPUI's test window can't be minimized: "minimize" is tried on the real one.
     let (answer, wants) = tell_wanting(&mut window, "quit");
     assert_eq!(
@@ -1085,7 +1100,8 @@ fn told_by_key(action: &str) -> Option<&'static str> {
         "ToggleAlwaysOnTop" => "set always-on-top on",
         "OpenSettings" => "show settings",
         "Quit" => "quit",
-        "HideWindow" => "hide",
+        // Cmd+H and "hide" both hide the app on macOS.
+        "HideWindow" | "HideApp" => "hide",
         "MinimizeWindow" => "minimize",
         _ => return None,
     })
@@ -1200,6 +1216,11 @@ fn everything_a_person_can_do_has_a_command() {
     }
     for binding in crate::ui::app::window_bindings() {
         let name = binding.action().name();
+        // Hide Others (Option+Cmd+H on macOS) hides the other apps and leaves
+        // the player as it is: there is nothing of the player's to tell.
+        if name == "bitstream::HideOtherApps" {
+            continue;
+        }
         examples.push(
             told_by_key(name).unwrap_or_else(|| panic!("the key action {name} has no command")),
         );
