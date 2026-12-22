@@ -5,7 +5,7 @@ use super::{Reply, Wants, later};
 use crate::eq::{self, Slider};
 use crate::hotkeys::{self, Action, Registry};
 use crate::settings::{SCALES, TrackCard};
-use crate::ui::settings_window::Change;
+use crate::ui::settings_window::{Change, explorer_menu_on};
 use crate::ui::{Bar, Player, platform};
 use crate::vis::{Bands, Mode, ScopeStyle, Style};
 use commands::{BANDS, Curve, Part, Preset, SETTINGS, Section, Update};
@@ -196,9 +196,7 @@ impl Player {
             "bar-falloff" => SPEEDS[usize::from(vis.bar_falloff.min(4))].into(),
             "peak-falloff" => SPEEDS[usize::from(vis.peak_falloff.min(4))].into(),
             "oscilloscope-style" => format!("{:?}", vis.scope).to_lowercase(),
-            "explorer-menu" if cfg!(windows) => {
-                on(std::env::current_exe().is_ok_and(|exe| crate::explorer::is_installed(&exe)))
-            }
+            "explorer-menu" if cfg!(windows) => on(explorer_menu_on()),
             "update-check" => on(settings.update_check),
             "tell-ai-agents" => on(settings.tell_ai_agents),
             hotkey => {

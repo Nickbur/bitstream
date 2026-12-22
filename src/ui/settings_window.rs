@@ -1463,12 +1463,12 @@ fn set_autostart(local: &Rc<RefCell<Local>>, on: bool) {
 }
 
 #[cfg(windows)]
-fn explorer_menu_on() -> bool {
+pub(crate) fn explorer_menu_on() -> bool {
     std::env::current_exe().is_ok_and(|exe| crate::explorer::is_installed(&exe))
 }
 
 #[cfg(not(windows))]
-fn explorer_menu_on() -> bool {
+pub(crate) fn explorer_menu_on() -> bool {
     false
 }
 
