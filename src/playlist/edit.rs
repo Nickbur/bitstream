@@ -8,7 +8,7 @@
 
 use super::{Entry, Location, Playlist};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// What Sort orders by (spec 6).
@@ -66,12 +66,26 @@ pub struct Deletion {
 /// whose disks ignore case) its path came with, plus a CUE track's or a
 /// song's number; a stream's address as written.
 fn same_track(entry: &Entry) -> String {
-    let key = entry.key();
     match entry.location {
-        Location::File(_) if cfg!(windows) => key.replace('\\', "/").to_lowercase(),
-        Location::File(_) if cfg!(target_os = "macos") => key.to_lowercase(),
-        _ => key,
+        Location::File(_) => folded(entry.key()),
+        Location::Url(_) => entry.key(),
     }
+}
+
+/// A path as "no duplicates" compares it.
+fn folded(path: String) -> String {
+    if cfg!(windows) {
+        path.replace('\\', "/").to_lowercase()
+    } else if cfg!(target_os = "macos") {
+        path.to_lowercase()
+    } else {
+        path
+    }
+}
+
+/// Whether the entry is one part of its file: a CUE track or a song.
+fn is_part(entry: &Entry) -> bool {
+    entry.span.is_some() || entry.song.is_some()
 }
 
 impl Playlist {
@@ -123,6 +137,18 @@ impl Playlist {
         }
     }
 
+    /// Deselect every row that is not in `view`, so what a command does to
+    /// the selected tracks never reaches one a search hides.
+    pub fn keep_selection_in(&mut self, view: &[usize]) {
+        let mut shown = vec![false; self.entries.len()];
+        for &index in view {
+            shown[index] = true;
+        }
+        for (entry, shown) in self.entries.iter_mut().zip(shown) {
+            entry.selected &= shown;
+        }
+    }
+
     pub fn selected_count(&self) -> usize {
         self.entries.iter().filter(|entry| entry.selected).count()
     }
@@ -151,26 +177,45 @@ impl Playlist {
     }
 
     /// Add tracks before `at` (the end with none), passing over every one
-    /// the list has already, and a file that comes twice (spec 6, BS32).
+    /// the list has already, and a file that comes twice (spec 6, BS32). A
+    /// whole file is also there when the list has parts of it: its songs, as
+    /// it was read, or its CUE tracks.
     pub fn add(&mut self, entries: Vec<Entry>, at: Option<usize>) -> Added {
-        let known: HashMap<String, u64> = self
-            .entries
-            .iter()
-            .map(|entry| (same_track(entry), entry.id))
-            .collect();
-        let mut new = Vec::new();
-        // Where each incoming track is: an id already in the list, or the
-        // place among the new ones.
+        // Where each track is: an id already in the list, or the place among
+        // the new ones.
+        let mut known: HashMap<String, Result<usize, u64>> = HashMap::new();
+        // The same by file, for the files that are in as parts.
+        let mut parts: HashMap<String, Result<usize, u64>> = HashMap::new();
+        for entry in &self.entries {
+            known.entry(same_track(entry)).or_insert(Err(entry.id));
+            if is_part(entry) {
+                parts
+                    .entry(folded(entry.location.full()))
+                    .or_insert(Err(entry.id));
+            }
+        }
+        let mut new: Vec<Entry> = Vec::new();
         let mut places = Vec::with_capacity(entries.len());
-        let mut came = std::collections::HashSet::new();
+        let mut came = HashSet::new();
         for entry in entries {
             let key = same_track(&entry);
             if !came.insert(key.clone()) {
                 continue;
             }
-            match known.get(&key) {
-                Some(&id) => places.push(Err(id)),
+            let whole = !is_part(&entry) && entry.location.file().is_some();
+            let there = known.get(&key).copied().or_else(|| {
+                whole
+                    .then(|| parts.get(&folded(entry.location.full())).copied())
+                    .flatten()
+            });
+            match there {
+                Some(place) => places.push(place),
                 None => {
+                    if is_part(&entry) {
+                        parts
+                            .entry(folded(entry.location.full()))
+                            .or_insert(Ok(new.len()));
+                    }
                     places.push(Ok(new.len()));
                     new.push(entry);
                 }
@@ -199,15 +244,26 @@ impl Playlist {
     /// a song's file the file's other songs, and a station has no file, so
     /// they stay; with nothing else selected the menu item is greyed.
     pub fn deletion(&self) -> Deletion {
+        self.deletion_where(|entry| entry.selected)
+    }
+
+    /// The same for the tracks with these ids (spec 8.1).
+    pub fn deletion_of(&self, ids: &[u64]) -> Deletion {
+        let ids: HashSet<u64> = ids.iter().copied().collect();
+        self.deletion_where(|entry| ids.contains(&entry.id))
+    }
+
+    fn deletion_where(&self, taken: impl Fn(&Entry) -> bool) -> Deletion {
         let mut deletion = Deletion::default();
+        let mut seen = HashSet::new();
         for entry in self
             .entries
             .iter()
-            .filter(|entry| entry.selected && entry.span.is_none() && entry.song.is_none())
+            .filter(|entry| taken(entry) && entry.span.is_none() && entry.song.is_none())
         {
             if let Location::File(path) = &entry.location {
                 deletion.ids.push(entry.id);
-                if !deletion.files.contains(path) {
+                if seen.insert(path) {
                     deletion.files.push(path.clone());
                 }
             }
@@ -253,7 +309,8 @@ impl Playlist {
 
     /// Put what the reader read into the rows (BS49): each track gets its
     /// tags and length; a file that holds several songs gets a row per song.
-    /// A track that left the list meanwhile is skipped. How many rows
+    /// A track that left the list meanwhile is skipped, and so is a result
+    /// for a row read already: a file can be asked for twice. How many rows
     /// changed.
     pub fn apply_reads(&mut self, batch: Vec<(u64, super::reader::Songs)>) -> usize {
         let at: HashMap<u64, usize> = self
@@ -262,9 +319,11 @@ impl Playlist {
             .enumerate()
             .map(|(index, entry)| (entry.id, index))
             .collect();
+        let mut seen = HashSet::new();
         let mut work: Vec<(usize, super::reader::Songs)> = batch
             .into_iter()
             .filter_map(|(id, songs)| Some((*at.get(&id)?, songs)))
+            .filter(|&(index, _)| self.entries[index].unread && seen.insert(index))
             .collect();
         // From the end of the list, so the rows added for extra songs don't
         // move the ones still to be filled.
@@ -296,44 +355,29 @@ impl Playlist {
             .any(|entry| entry.selected && entry.location.file().is_some())
     }
 
-    /// The folders to open for the selected tracks, each once with its
-    /// selected files, in list order (spec 6, Row menu). A CUE track shows
-    /// its audio file. A file that is gone opens its folder when that is
-    /// still there; with the folder gone too, its name is listed.
-    pub fn reveal_plan(&self, exists: impl Fn(&Path) -> bool) -> RevealPlan {
-        let mut plan = RevealPlan::default();
-        for entry in self.entries.iter().filter(|entry| entry.selected) {
-            let Some(file) = entry.location.file() else {
-                continue;
-            };
-            let folder = file.parent().unwrap_or(Path::new("")).to_path_buf();
-            if !exists(file) && !exists(&folder) {
-                plan.gone.push(entry.location.file_name());
-                continue;
-            }
-            let group = match plan
-                .folders
-                .iter()
-                .position(|reveal| reveal.folder == folder)
-            {
-                Some(at) => &mut plan.folders[at],
-                None => {
-                    plan.folders.push(Reveal {
-                        folder,
-                        files: Vec::new(),
-                    });
-                    plan.folders.last_mut().expect("just pushed")
-                }
-            };
-            if exists(file) && !group.files.iter().any(|known| known == file) {
-                group.files.push(file.to_path_buf());
-            }
-        }
-        plan
+    /// The files of the selected tracks, in list order: a CUE track gives its
+    /// audio file, a station has none.
+    pub fn selected_files(&self) -> Vec<PathBuf> {
+        self.files_where(|entry| entry.selected)
+    }
+
+    /// The same for the tracks with these ids (spec 8.1).
+    pub fn files_of(&self, ids: &[u64]) -> Vec<PathBuf> {
+        let ids: HashSet<u64> = ids.iter().copied().collect();
+        self.files_where(|entry| ids.contains(&entry.id))
+    }
+
+    fn files_where(&self, taken: impl Fn(&Entry) -> bool) -> Vec<PathBuf> {
+        self.entries
+            .iter()
+            .filter(|entry| taken(entry))
+            .filter_map(|entry| entry.location.file().map(Path::to_path_buf))
+            .collect()
     }
 
     /// Remove the rows with these ids.
     pub fn remove_ids(&mut self, ids: &[u64]) -> usize {
+        let ids: HashSet<u64> = ids.iter().copied().collect();
         self.retain(|entry| !ids.contains(&entry.id))
     }
 
@@ -380,14 +424,24 @@ impl Playlist {
     /// Move the selected tracks, in their order, to just before the entry at
     /// `before` (the end of the list when past it), as dragging rows does.
     pub fn move_selected(&mut self, before: usize) {
+        self.move_where(|entry| entry.selected, before);
+    }
+
+    /// The same for the tracks with these ids (spec 8.1).
+    pub fn move_ids(&mut self, ids: &[u64], before: usize) {
+        let ids: HashSet<u64> = ids.iter().copied().collect();
+        self.move_where(|entry| ids.contains(&entry.id), before);
+    }
+
+    fn move_where(&mut self, moved: impl Fn(&Entry) -> bool, before: usize) {
         let before = before.min(self.entries.len());
         let at = self.entries[..before]
             .iter()
-            .filter(|entry| !entry.selected)
+            .filter(|entry| !moved(entry))
             .count();
         let (mut moved, mut rest): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut self.entries)
             .into_iter()
-            .partition(|entry| entry.selected);
+            .partition(|entry| moved(entry));
         let tail = rest.split_off(at);
         rest.append(&mut moved);
         rest.extend(tail);
@@ -426,6 +480,35 @@ impl Playlist {
     }
 }
 
+/// The folders to open for these files, each once with its files, in the
+/// order given (spec 6, Row menu). A file that is gone opens its folder when
+/// that is still there; with the folder gone too, its name is listed. It asks
+/// the disk about every file, so it runs off the window's thread.
+pub fn plan_reveal(files: &[PathBuf], exists: impl Fn(&Path) -> bool) -> RevealPlan {
+    let mut plan = RevealPlan::default();
+    let mut folders: HashMap<PathBuf, usize> = HashMap::new();
+    let mut listed = HashSet::new();
+    for file in files {
+        let folder = file.parent().unwrap_or(Path::new("")).to_path_buf();
+        let there = exists(file);
+        if !there && !exists(&folder) {
+            plan.gone.push(Location::File(file.clone()).file_name());
+            continue;
+        }
+        let at = *folders.entry(folder.clone()).or_insert_with(|| {
+            plan.folders.push(Reveal {
+                folder,
+                files: Vec::new(),
+            });
+            plan.folders.len() - 1
+        });
+        if there && listed.insert(file) {
+            plan.folders[at].files.push(file.clone());
+        }
+    }
+    plan
+}
+
 /// The indices of the entries that match `query` (spec 6, J): every word of
 /// it, in any case, appears in the row's name or in the file name.
 pub fn search(entries: &[Entry], query: &str) -> Vec<usize> {
@@ -461,8 +544,21 @@ impl PartialOrd for NaturalKey {
     }
 }
 
-/// Compare two strings as people read them: letters without regard to case,
-/// runs of digits by their value.
+/// The Ukrainian and Russian alphabets in one: Unicode puts the letters only
+/// one of them has (ё, є, і, ї, ґ) outside the run of the others.
+const CYRILLIC: &str = "абвгґдеёєжзиіїйклмнопрстуфхцчшщъыьэюя";
+
+/// Where a lowercase letter sorts: a Cyrillic one by its place in the
+/// alphabet, among the Cyrillic block; anything else by its code point.
+fn letter_key(c: char) -> (u32, usize) {
+    match CYRILLIC.chars().position(|letter| letter == c) {
+        Some(place) => (u32::from('а'), place),
+        None => (u32::from(c), 0),
+    }
+}
+
+/// Compare two strings as people read them: letters without regard to case
+/// and in the order of their alphabet, runs of digits by their value.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
     loop {
@@ -487,7 +583,10 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
                 }
             }
             (Some(x), Some(y)) => {
-                let order = x.to_lowercase().cmp(y.to_lowercase());
+                let order = x
+                    .to_lowercase()
+                    .map(letter_key)
+                    .cmp(y.to_lowercase().map(letter_key));
                 if order != Ordering::Equal {
                     return order;
                 }
@@ -864,6 +963,90 @@ mod tests {
         assert_eq!((added.added, added.old), (0, vec![1]));
     }
 
+    /// A whole file as the walk finds it, its tags not read yet.
+    fn found(path: &str) -> Entry {
+        let mut entry = file(path);
+        entry.unread = true;
+        entry
+    }
+
+    #[test]
+    fn a_file_listed_as_its_songs_or_cue_tracks_is_not_added_again() {
+        let mut playlist = Playlist::default();
+        let song = |n| {
+            let mut entry = file("D:/Games/Steppe Run.nsf");
+            entry.song = Some(n);
+            entry
+        };
+        let mut cue = file("D:/Rips/Gloria.flac");
+        cue.span = Some(crate::playlist::Span {
+            start: 0.,
+            end: None,
+            number: 1,
+        });
+        playlist.add(vec![song(0), song(1), cue], None);
+        let again = playlist.add(
+            vec![
+                found("D:/Games/Steppe Run.nsf"),
+                found("D:/Rips/Gloria.flac"),
+            ],
+            None,
+        );
+        assert_eq!(again.added, 0);
+        assert_eq!(again.old, [0, 2], "the first row of each file");
+        assert_eq!(again.first, Some(0));
+        assert_eq!(playlist.len(), 3);
+    }
+
+    #[test]
+    fn a_whole_file_picked_with_its_cue_sheet_comes_in_once() {
+        let mut playlist = Playlist::default();
+        let mut cue = file("D:/Rips/Gloria.flac");
+        cue.span = Some(crate::playlist::Span {
+            start: 0.,
+            end: None,
+            number: 1,
+        });
+        let added = playlist.add(vec![cue, found("D:/Rips/Gloria.flac")], None);
+        assert_eq!((added.added, playlist.len()), (1, 1));
+    }
+
+    #[test]
+    fn a_result_for_a_row_read_already_changes_nothing() {
+        let mut playlist = unread_list();
+        let id = playlist.entries()[1].id();
+        let three = songs(&["Dawn", "Dusk", "Night"]);
+        assert_eq!(
+            playlist.apply_reads(vec![(id, three.clone()), (id, three.clone())]),
+            1
+        );
+        assert_eq!(playlist.len(), 5);
+        assert_eq!(playlist.apply_reads(vec![(id, three)]), 0);
+        assert_eq!(playlist.len(), 5);
+    }
+
+    #[test]
+    fn a_search_deselects_the_rows_out_of_sight() {
+        let mut playlist = list(4);
+        playlist.select_all(&[0, 1, 2, 3]);
+        playlist.keep_selection_in(&[1, 3]);
+        assert_eq!(selected(&playlist), [1, 3]);
+    }
+
+    #[test]
+    fn cyrillic_letters_sort_in_the_order_of_their_alphabets() {
+        let in_order = |letters: &str| {
+            let mut sorted: Vec<String> = letters.split(' ').rev().map(String::from).collect();
+            sorted.sort_by(|a, b| natural_cmp(a, b));
+            assert_eq!(sorted.join(" "), letters);
+        };
+        in_order("а б в г ґ д е є ж з и і ї й к л м н о п р с т у ф х ц ч ш щ ь ю я");
+        in_order("д е ё ж щ ъ ы ь э ю я");
+        assert_eq!(natural_cmp("Іскра", "іскра"), Ordering::Equal);
+        assert_eq!(natural_cmp("Пісня 2", "пісня 10"), Ordering::Less);
+        assert_eq!(natural_cmp("zebra", "Їжак"), Ordering::Less);
+    }
+
     #[test]
     fn delete_from_disk_takes_whole_files_and_leaves_cue_tracks_and_stations() {
         let mut playlist = Playlist::default();
@@ -1045,7 +1228,7 @@ mod tests {
     fn one_file_opens_its_folder_with_it_selected() {
         let mut playlist = reveal_list();
         playlist.select_only(&[0]);
-        let plan = playlist.reveal_plan(there);
+        let plan = plan_reveal(&playlist.selected_files(), there);
         assert_eq!(
             plan.folders,
             [Reveal {
@@ -1060,7 +1243,7 @@ mod tests {
     fn several_files_of_one_folder_open_it_once() {
         let mut playlist = reveal_list();
         playlist.select_only(&[1, 0]);
-        let plan = playlist.reveal_plan(there);
+        let plan = plan_reveal(&playlist.selected_files(), there);
         assert_eq!(plan.folders.len(), 1);
         assert_eq!(
             plan.folders[0].files,
@@ -1076,8 +1259,7 @@ mod tests {
     fn files_of_several_folders_open_each_folder_once_in_list_order() {
         let mut playlist = reveal_list();
         playlist.select_only(&[2, 0, 1]);
-        let folders: Vec<_> = playlist
-            .reveal_plan(there)
+        let folders: Vec<_> = plan_reveal(&playlist.selected_files(), there)
             .folders
             .into_iter()
             .map(|reveal| (reveal.folder, reveal.files.len()))
@@ -1096,15 +1278,21 @@ mod tests {
         let mut playlist = reveal_list();
         playlist.select_only(&[2]);
         assert_eq!(
-            playlist.reveal_plan(there).folders[0].files,
+            plan_reveal(&playlist.selected_files(), there).folders[0].files,
             [PathBuf::from("D:/Music/Gloria/CDImage.flac")]
         );
         playlist.select_only(&[3]);
-        assert_eq!(playlist.reveal_plan(there), RevealPlan::default());
+        assert_eq!(
+            plan_reveal(&playlist.selected_files(), there),
+            RevealPlan::default()
+        );
         assert!(!playlist.has_revealable(), "greyed for a station alone");
         playlist.select_only(&[3, 0]);
         assert!(playlist.has_revealable());
-        assert_eq!(playlist.reveal_plan(there).folders.len(), 1);
+        assert_eq!(
+            plan_reveal(&playlist.selected_files(), there).folders.len(),
+            1
+        );
         playlist.select_none();
         assert!(!playlist.has_revealable());
     }
@@ -1115,7 +1303,7 @@ mod tests {
         // Folder there, file gone: the folder opens with nothing selected.
         let missing = |path: &Path| there(path) && !path.ends_with("Druh.flac");
         playlist.select_only(&[1]);
-        let plan = playlist.reveal_plan(missing);
+        let plan = plan_reveal(&playlist.selected_files(), missing);
         assert_eq!(
             plan.folders,
             [Reveal {
@@ -1125,7 +1313,7 @@ mod tests {
         );
         // File and folder gone: a notice's worth of names.
         playlist.select_only(&[4, 0]);
-        let plan = playlist.reveal_plan(there);
+        let plan = plan_reveal(&playlist.selected_files(), there);
         assert_eq!(plan.gone, ["gone.mp3"]);
         assert_eq!(plan.folders.len(), 1);
     }
@@ -1134,7 +1322,12 @@ mod tests {
     fn a_file_listed_twice_is_selected_once() {
         let mut playlist = reveal_list();
         playlist.select_only(&[0, 5]);
-        assert_eq!(playlist.reveal_plan(there).folders[0].files.len(), 1);
+        assert_eq!(
+            plan_reveal(&playlist.selected_files(), there).folders[0]
+                .files
+                .len(),
+            1
+        );
     }
 
     fn unread_list() -> Playlist {
@@ -1219,6 +1412,27 @@ mod tests {
         assert!(
             playlist.entries()[4].selected,
             "the selection moved with its row"
+        );
+    }
+
+    #[test]
+    fn tracks_named_by_id_move_go_to_the_bin_and_are_shown_like_the_selected_ones() {
+        let mut playlist = list(5);
+        let ids: Vec<u64> = playlist.entries().iter().map(Entry::id).collect();
+        playlist.move_ids(&[ids[3], ids[0]], 2);
+        assert_eq!(names(&playlist), ["01", "00", "03", "02", "04"]);
+        playlist.move_ids(&[ids[1]], usize::MAX);
+        assert_eq!(names(&playlist), ["00", "03", "02", "04", "01"]);
+        let deletion = playlist.deletion_of(&[ids[2], ids[4]]);
+        assert_eq!(deletion.ids, [ids[2], ids[4]]);
+        assert_eq!(deletion.files.len(), 2);
+        assert!(playlist.deletion().ids.is_empty(), "nothing is selected");
+        let plan = plan_reveal(&playlist.files_of(&[ids[2]]), |_| true);
+        assert_eq!(plan.folders.len(), 1);
+        assert_eq!(plan.folders[0].files, [PathBuf::from("D:/Music/02.flac")]);
+        assert_eq!(
+            plan_reveal(&playlist.selected_files(), |_| true),
+            RevealPlan::default()
         );
     }
 }

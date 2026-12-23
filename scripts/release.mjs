@@ -61,7 +61,11 @@ export function checksums(hashes) {
         .join('');
 }
 
-/** A Scoop manifest for the portable ZIP. */
+/**
+ * A Scoop manifest for the portable ZIP. `bitstream-do` goes on the PATH. Before an uninstall or an update (Scoop
+ * uninstalls the old version first) the player quits, an AI chat's `bitstream-do mcp` ends, since files in use can't
+ * be removed, and the guide for AI agents goes; the next start of a new version writes the guide again.
+ */
 export function scoopManifest({ version, hash }) {
     const manifest = {
         version,
@@ -71,7 +75,13 @@ export function scoopManifest({ version, hash }) {
         architecture: {
             '64bit': { url: downloadUrl(version, ASSETS.windowsPortable), hash },
         },
+        bin: ['bitstream-do.exe'],
         shortcuts: [['bitstream.exe', 'Bitstream']],
+        pre_uninstall: [
+            'Start-Process -Wait -FilePath "$dir\\bitstream.exe" -ArgumentList \'--quit\'',
+            'Get-Process bitstream-do -ErrorAction SilentlyContinue | Stop-Process -Force',
+            'Start-Process -Wait -FilePath "$dir\\bitstream.exe" -ArgumentList \'--remove-skill\'',
+        ],
         checkver: 'github',
         autoupdate: {
             architecture: {
@@ -82,7 +92,10 @@ export function scoopManifest({ version, hash }) {
     return `${JSON.stringify(manifest, null, 4)}\n`;
 }
 
-/** A Homebrew cask for the two disk images. */
+/**
+ * A Homebrew cask for the two disk images. The app updates itself, so brew leaves its upgrades to it. `bitstream-do`
+ * goes on the PATH; an uninstall takes the guide for AI agents away before the app goes (macOS has no uninstaller).
+ */
 export function homebrewCask({ version, armHash, intelHash }) {
     return `cask "bitstream" do
   arch arm: "arm64", intel: "x64"
@@ -96,9 +109,17 @@ export function homebrewCask({ version, armHash, intelHash }) {
   desc "Audio player with a spectrum visualizer and a 10-band equalizer"
   homepage "${HOMEPAGE}"
 
-  app "Bitstream.app"
+  auto_updates true
 
-  uninstall quit: "net.burakov.Bitstream"
+  app "Bitstream.app"
+  binary "#{appdir}/Bitstream.app/Contents/MacOS/bitstream-do"
+
+  uninstall quit:   "net.burakov.Bitstream",
+            script: {
+              executable:   "#{appdir}/Bitstream.app/Contents/MacOS/bitstream",
+              args:         ["--remove-skill"],
+              must_succeed: false,
+            }
 
   zap trash: [
     "~/Library/Application Support/net.burakov.Bitstream",

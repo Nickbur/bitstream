@@ -6,11 +6,13 @@
 
 use super::Player;
 use super::app::CloseBar;
+use super::confirm;
 use super::layout::STRIP_HEIGHT;
-use super::settings_window::settings_scale;
+use super::picture::{self, Picture};
+use super::settings_window::{fitted_scale, work_area};
 use super::theme::{ACCENT, DANGER, HOVER, MUTED, SELECTED, STRIP, hsla};
 use super::title_bar::strip_button;
-use super::widgets::{button, button_when, checkbox};
+use super::widgets::{button, button_when, checkbox, tip};
 use crate::format;
 use crate::lookup::covers;
 use crate::lookup::musicbrainz::{self, Candidate};
@@ -22,9 +24,12 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use found_cover::Covers;
 
@@ -45,9 +50,10 @@ const MAX_CANDIDATES: usize = 6;
 /// The cover's side.
 const COVER_SIDE: f32 = 112.;
 
-/// The window's size for the player's scale of `scale` percent.
-pub fn window_size(scale: u16) -> Size<Pixels> {
-    let scale = f32::from(settings_scale(scale)) / 100.;
+/// The window's size for the player's scale of `scale` percent on a screen
+/// with `room`.
+pub fn window_size(scale: u16, room: Option<Size<Pixels>>) -> Size<Pixels> {
+    let scale = fitted_scale(scale, SIZE, room);
     size(px(SIZE.0 * scale), px(SIZE.1 * scale))
 }
 
@@ -55,7 +61,7 @@ pub fn window_size(scale: u16) -> Size<Pixels> {
 const SEVERAL: &str = "Several values";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Field {
+pub(super) enum Field {
     Track,
     Disc,
     Bpm,
@@ -72,7 +78,7 @@ enum Field {
 }
 
 impl Field {
-    const ALL: [Field; 13] = [
+    pub(super) const ALL: [Field; 13] = [
         Field::Track,
         Field::Disc,
         Field::Bpm,
@@ -106,6 +112,69 @@ impl Field {
         }
     }
 
+    /// How a command names it (spec 8.1), as `commands::TAGS` does.
+    pub(super) fn id(self) -> &'static str {
+        match self {
+            Field::Track => "track",
+            Field::Disc => "disc",
+            Field::Bpm => "bpm",
+            Field::Title => "title",
+            Field::Artist => "artist",
+            Field::Album => "album",
+            Field::AlbumArtist => "album-artist",
+            Field::Year => "year",
+            Field::Genre => "genre",
+            Field::Comment => "comment",
+            Field::Composer => "composer",
+            Field::Publisher => "publisher",
+            Field::Lyrics => "lyrics",
+        }
+    }
+
+    pub(super) fn from_id(id: &str) -> Option<Field> {
+        Field::ALL.into_iter().find(|field| field.id() == id)
+    }
+
+    /// Take what `from` does to the field into `to`.
+    pub(super) fn copy_change(self, from: &Edit, to: &mut Edit) {
+        match self {
+            Field::Track => to.track = from.track.clone(),
+            Field::Disc => to.disc = from.disc.clone(),
+            Field::Bpm => to.bpm = from.bpm.clone(),
+            Field::Title => to.title = from.title.clone(),
+            Field::Artist => to.artist = from.artist.clone(),
+            Field::Album => to.album = from.album.clone(),
+            Field::AlbumArtist => to.album_artist = from.album_artist.clone(),
+            Field::Year => to.year = from.year.clone(),
+            Field::Genre => to.genre = from.genre.clone(),
+            Field::Comment => to.comment = from.comment.clone(),
+            Field::Composer => to.composer = from.composer.clone(),
+            Field::Publisher => to.publisher = from.publisher.clone(),
+            Field::Lyrics => to.lyrics = from.lyrics.clone(),
+        }
+    }
+
+    /// Whether `edit` sets or clears it.
+    pub(super) fn is_changed_by(self, edit: &Edit) -> bool {
+        let text = |change: &Change<String>| *change != Change::Keep;
+        let number = |change: &Change<u32>| *change != Change::Keep;
+        match self {
+            Field::Track => number(&edit.track),
+            Field::Disc => number(&edit.disc),
+            Field::Bpm => number(&edit.bpm),
+            Field::Title => text(&edit.title),
+            Field::Artist => text(&edit.artist),
+            Field::Album => text(&edit.album),
+            Field::AlbumArtist => text(&edit.album_artist),
+            Field::Year => text(&edit.year),
+            Field::Genre => text(&edit.genre),
+            Field::Comment => text(&edit.comment),
+            Field::Composer => text(&edit.composer),
+            Field::Publisher => text(&edit.publisher),
+            Field::Lyrics => text(&edit.lyrics),
+        }
+    }
+
     /// The field's lines in the box: the long texts take several.
     fn rows(self) -> usize {
         match self {
@@ -116,7 +185,7 @@ impl Field {
     }
 
     /// The field's value in what a file says.
-    fn of(self, fields: &Fields) -> Option<String> {
+    pub(super) fn of(self, fields: &Fields) -> Option<String> {
         let number = |n: Option<u32>| n.map(|n| n.to_string());
         match self {
             Field::Track => number(fields.track),
@@ -136,7 +205,7 @@ impl Field {
     }
 
     /// Put what was typed into the edit: empty clears the field.
-    fn put(self, edit: &mut Edit, text: &str) -> Result<(), String> {
+    pub(super) fn put(self, edit: &mut Edit, text: &str) -> Result<(), String> {
         let text_change = |text: &str| {
             let text = text.trim_end();
             if text.trim().is_empty() {
@@ -162,7 +231,13 @@ impl Field {
             Field::Artist => edit.artist = text_change(text),
             Field::Album => edit.album = text_change(text),
             Field::AlbumArtist => edit.album_artist = text_change(text),
-            Field::Year => edit.year = text_change(text),
+            Field::Year => {
+                let value = text.trim();
+                if !value.is_empty() && !is_date(value) {
+                    return Err("Year must be YYYY, YYYY-MM or YYYY-MM-DD".into());
+                }
+                edit.year = text_change(value);
+            }
             Field::Genre => edit.genre = text_change(text),
             Field::Comment => edit.comment = text_change(text),
             Field::Composer => edit.composer = text_change(text),
@@ -171,6 +246,19 @@ impl Field {
         }
         Ok(())
     }
+}
+
+/// A year, or a date in the one order every tag format reads.
+fn is_date(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('-').collect();
+    let part = |index: usize, digits: usize, most: u32| {
+        parts.get(index).is_none_or(|part| {
+            part.len() == digits
+                && part.bytes().all(|byte| byte.is_ascii_digit())
+                && part.parse().is_ok_and(|n: u32| (1..=most).contains(&n))
+        })
+    };
+    parts.len() <= 3 && part(0, 4, 9999) && part(1, 2, 12) && part(2, 2, 31)
 }
 
 /// What the tracks say in one field.
@@ -225,10 +313,25 @@ struct Target {
     meta: TrackMeta,
     /// Why the track can't be edited, when it can't.
     refusal: Option<String>,
+    /// The file's text fields; its cover is in `cover`.
     fields: Fields,
+    /// One copy for every track that has the same picture.
+    cover: Option<Arc<tags::Cover>>,
     size: Option<u64>,
     gone: bool,
     gain: (Option<String>, Option<String>),
+}
+
+/// The distinct covers read so far.
+type CoverPool = HashSet<Arc<tags::Cover>>;
+
+fn shared_copy(pool: &mut CoverPool, cover: tags::Cover) -> Arc<tags::Cover> {
+    if let Some(known) = pool.get(&cover) {
+        return known.clone();
+    }
+    let cover = Arc::new(cover);
+    pool.insert(cover.clone());
+    cover
 }
 
 impl Target {
@@ -247,7 +350,7 @@ impl Target {
 }
 
 /// Read what a track's file says, off the window's thread.
-fn load(spec: Spec) -> Target {
+fn load(spec: Spec, covers: &mut CoverPool) -> Target {
     let Spec {
         id,
         location,
@@ -268,37 +371,118 @@ fn load(spec: Spec) -> Target {
             Ok(metadata) => size = Some(metadata.len()),
             Err(e) => gone = e.kind() == std::io::ErrorKind::NotFound,
         }
-        if refusal.is_none() && song.is_none() {
-            match tags::read(path) {
-                Ok(read) => fields = read,
-                Err(e) => refusal = Some(e.to_string()),
+        let editable = refusal.is_none() && song.is_none();
+        match tags::open(path) {
+            Ok(file) => {
+                gain = replay_gain(&file);
+                if editable {
+                    fields = tags::fields_of(&file);
+                }
             }
+            Err(e) if editable => refusal = Some(e.to_string()),
+            Err(_) => {}
         }
-        gain = replay_gain(path);
     }
+    let cover = fields.cover.take().map(|cover| shared_copy(covers, cover));
     Target {
         id,
         location,
         meta,
         refusal,
         fields,
+        cover,
         size,
         gone,
         gain,
     }
 }
 
-/// The ReplayGain values a file carries: track, album.
-fn replay_gain(path: &std::path::Path) -> (Option<String>, Option<String>) {
+/// What "tags" tells about one track (spec 8.1): every field the file has,
+/// whether it has a cover, and the properties File info shows on its right.
+/// With `cover_to` the cover goes into that file too; why it didn't, if not.
+/// A file already there goes to the Recycle Bin through `to_bin` first.
+pub(super) fn describe(
+    spec: Spec,
+    cover_to: Option<&std::path::Path>,
+    to_bin: ToBin,
+) -> serde_json::Value {
+    let target = load(spec, &mut CoverPool::new());
+    let mut told = serde_json::Map::new();
+    told.insert("id".into(), format!("t{}", target.id).into());
+    for field in Field::ALL {
+        if let Some(value) = field.of(&target.fields) {
+            told.insert(field.id().into(), value.into());
+        }
+    }
+    told.insert("cover".into(), target.cover.is_some().into());
+    for (label, value) in side_rows(std::slice::from_ref(&target)) {
+        let key = label.to_lowercase().replace(' ', "-");
+        told.insert(key, value.into());
+    }
+    if let Some(why) = &target.refusal {
+        told.insert("can't-be-edited".into(), why.as_str().into());
+    }
+    if let Some(path) = cover_to {
+        let saved = match &target.cover {
+            Some(cover) => save_cover(&cover.data, path, to_bin),
+            None => Err("The track has no cover.".to_string()),
+        };
+        match saved {
+            Ok(replaced) => {
+                told.insert("cover-saved-to".into(), path.to_string_lossy().into());
+                if replaced {
+                    told.insert("old-file".into(), "in the Recycle Bin".into());
+                }
+            }
+            Err(why) => {
+                told.insert("cover-not-saved".into(), why.into());
+            }
+        }
+    }
+    serde_json::Value::Object(told)
+}
+
+/// What moves files to the Recycle Bin.
+type ToBin = fn(&[PathBuf]) -> anyhow::Result<()>;
+
+/// Put a cover into the file a caller named. What is there already is not
+/// written over: it goes to the Recycle Bin, or it stays and the cover is not
+/// saved (spec 8.1). Whether a file went there.
+fn save_cover(cover: &[u8], path: &std::path::Path, to_bin: ToBin) -> Result<bool, String> {
+    use std::io::Write as _;
+    let shown = path.display();
+    // The bin takes a folder with all that is in it.
+    if path.is_dir() {
+        return Err(format!("{shown} is a folder. Name a file."));
+    }
+    let there = path.exists();
+    if there {
+        if !crate::trash::recyclable(path) {
+            return Err(format!(
+                "{shown} is there already and can't go to the Recycle Bin. Name another file."
+            ));
+        }
+        to_bin(&[path.to_path_buf()])
+            .map_err(|e| format!("{shown} couldn't go to the Recycle Bin: {e:#}"))?;
+    }
+    std::fs::File::create_new(path)
+        .and_then(|mut file| file.write_all(cover))
+        .map_err(|e| format!("Couldn't write {shown}: {e}"))?;
+    Ok(there)
+}
+
+/// The ReplayGain values a file carries: track, album. Every tag is asked,
+/// the format's own first: MP3Gain writes an APE tag beside the ID3v2 one.
+fn replay_gain(file: &lofty::file::TaggedFile) -> (Option<String>, Option<String>) {
     use lofty::prelude::*;
     use lofty::tag::ItemKey;
-    let Ok(file) = lofty::read_from_path(path) else {
-        return (None, None);
+    let get = |key| {
+        file.primary_tag()
+            .into_iter()
+            .chain(file.tags())
+            .find_map(|tag| tag.get_string(key))
+            .map(str::to_string)
     };
-    let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) else {
-        return (None, None);
-    };
-    let get = |key| tag.get_string(key).map(str::to_string);
     (
         get(ItemKey::ReplayGainTrackGain),
         get(ItemKey::ReplayGainAlbumGain),
@@ -438,12 +622,35 @@ fn pick_image_file() -> Option<PathBuf> {
 
 /// What the cover area shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum CoverView {
+enum CoverView<'a> {
     None,
     /// The picture's bytes: the cover every track shares, or the new one.
-    One(Vec<u8>),
+    One(&'a [u8]),
     /// The tracks have different covers.
     Several,
+}
+
+/// The covers the files have, taken together: worked out when they are read
+/// or written, not at each draw.
+#[derive(Default)]
+enum OwnCover {
+    #[default]
+    None,
+    One(Arc<tags::Cover>),
+    Several,
+}
+
+impl OwnCover {
+    fn of<'a>(mut covers: impl Iterator<Item = Option<&'a Arc<tags::Cover>>>) -> OwnCover {
+        let Some(first) = covers.next() else {
+            return OwnCover::None;
+        };
+        // One copy per distinct cover, so the same picture is the same Arc.
+        if covers.any(|cover| cover.map(Arc::as_ptr) != first.map(Arc::as_ptr)) {
+            return OwnCover::Several;
+        }
+        first.map_or(OwnCover::None, |cover| OwnCover::One(cover.clone()))
+    }
 }
 
 /// An image on the clipboard, as bytes.
@@ -465,6 +672,13 @@ fn is_picture_file(path: &std::path::Path) -> bool {
                 .iter()
                 .any(|known| extension.eq_ignore_ascii_case(known))
         })
+}
+
+/// Where the user is going when File info asks about unsaved changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Leave {
+    Close,
+    Quit,
 }
 
 /// What the lookup's worker tells the window while it works.
@@ -577,6 +791,14 @@ fn plan_fill(current: &[(Field, String)], found: &[(Field, String)]) -> FillPlan
     plan
 }
 
+/// A field a pick touched: what its box held before, and what the pick left
+/// in it. A box that no longer holds that was changed by hand since.
+struct Picked {
+    field: Field,
+    before: String,
+    put: String,
+}
+
 /// What a candidate says, by field.
 fn found_fields(candidate: &Candidate) -> Vec<(Field, String)> {
     let mut found = vec![
@@ -609,7 +831,7 @@ pub struct TagWindow {
     /// boxes as they were before a candidate went in, and the network.
     lookup: Lookup,
     offers: Vec<Offer>,
-    before_pick: Option<Vec<(Field, String)>>,
+    before_pick: Vec<Picked>,
     /// What the pick did, and the fields it changed (filled, or replaced by a
     /// tick): their text is in `accent` until Save (BS56).
     pick_note: Option<String>,
@@ -633,14 +855,27 @@ pub struct TagWindow {
     cover_change: CoverChange,
     /// The covers Find info loads.
     covers: Covers,
-    /// The picture the cover area drew last, by its bytes.
-    cover_drawn: Option<(Vec<u8>, Option<Arc<Image>>)>,
+    own_cover: OwnCover,
+    /// The cover area's picture, and which decoding of it was asked last.
+    picture: Option<Picture>,
+    picture_run: u64,
+    /// Set when the window is gone: what still runs for it stops.
+    closed: Arc<AtomicBool>,
     pub(super) pick_image: PickImage,
+    /// The picture on the clipboard, read only when Paste is pressed.
+    pub(super) read_clipboard: fn(&App) -> Option<Vec<u8>>,
+    /// A question about unsaved changes is up.
+    /// The question about unsaved changes, while it is open.
+    question: Option<confirm::Asked>,
+    /// The player quits once the files are written.
+    quit_when_saved: bool,
     targets: Vec<Target>,
     loaded: bool,
     slots: Vec<Slot>,
     focus_handle: FocusHandle,
     strip_pressed: bool,
+    /// The work area of the screen the window opened on.
+    room: Option<Size<Pixels>>,
     notice: Option<String>,
     saving: bool,
 }
@@ -705,11 +940,12 @@ impl TagWindow {
             },
         };
         let pacing = pacing.unwrap_or_else(musicbrainz::Pacing::real);
+        cx.on_release(|this, _| this.call_off()).detach();
         let this = TagWindow {
             player,
             lookup: Lookup::Idle,
             offers: Vec::new(),
-            before_pick: None,
+            before_pick: Vec::new(),
             client,
             pacing,
             pick_note: None,
@@ -722,13 +958,20 @@ impl TagWindow {
             batch: None,
             cover_change: CoverChange::Keep,
             covers: Covers::new(covers),
-            cover_drawn: None,
+            own_cover: OwnCover::None,
+            picture: None,
+            picture_run: 0,
+            closed: Arc::new(AtomicBool::new(false)),
             pick_image: pick_image_file,
+            read_clipboard: clipboard_image,
+            question: None,
+            quit_when_saved: false,
             targets: Vec::new(),
             loaded: false,
             slots,
             focus_handle: cx.focus_handle(),
             strip_pressed: false,
+            room: work_area(window, cx),
             notice: None,
             saving: false,
         };
@@ -736,12 +979,27 @@ impl TagWindow {
         this
     }
 
+    /// The window is closing: a running search, fingerprinting and cover
+    /// loads stop.
+    fn call_off(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        if let Some(batch) = &self.batch {
+            batch.stop();
+        }
+    }
+
     /// Read the tracks off the window's thread, then fill the fields.
     fn read_tracks(&self, specs: Vec<Spec>, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
             let targets = cx
                 .background_executor()
-                .spawn(async move { specs.into_iter().map(load).collect::<Vec<_>>() })
+                .spawn(async move {
+                    let mut covers = CoverPool::new();
+                    specs
+                        .into_iter()
+                        .map(|spec| load(spec, &mut covers))
+                        .collect::<Vec<_>>()
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.targets = targets;
@@ -782,9 +1040,24 @@ impl TagWindow {
             slot.touched = false;
         }
         self.cover_change = CoverChange::Keep;
-        self.covers.let_go();
+        self.forget_pick();
         self.changed.clear();
-        cx.notify();
+        self.cover_changed(cx);
+    }
+
+    /// What Find info put beside the fields belongs to the boxes as they
+    /// were: it goes when they are read again, and when a new search starts.
+    fn forget_pick(&mut self) {
+        self.offers.clear();
+        self.before_pick.clear();
+        self.pick_note = None;
+        self.covers.forget();
+    }
+
+    /// Whether quitting now would lose something: typed changes, or files
+    /// still being written.
+    pub(super) fn holds_unsaved(&self) -> bool {
+        self.saving || self.is_dirty()
     }
 
     /// Whether anything typed is waiting for Save.
@@ -865,12 +1138,13 @@ impl TagWindow {
             cx.notify();
             return;
         };
+        self.forget_pick();
         self.lookup = Lookup::Searching;
         self.lookup_busy = false;
         self.lookup_listening = false;
         self.notice = None;
         let (client, pause) = (self.client.clone(), self.pacing.pause.clone());
-        let sound = self.sound.clone();
+        let (sound, closed) = (self.sound.clone(), self.closed.clone());
         let (sender, receiver) = std::sync::mpsc::channel::<Progress>();
         cx.spawn_in(window, async move |this, cx| {
             let worker = cx.background_executor().spawn(async move {
@@ -882,7 +1156,8 @@ impl TagWindow {
                     sound.as_ref(),
                     TextSearch::Always,
                     &Hooks {
-                        pause: &*pause,
+                        cancel: &closed,
+                        pause: &lookup::cancellable(&closed, &*pause),
                         // A busy answer: the line says so while it waits.
                         busy: &|| {
                             let _ = busy_sender.send(Progress::Busy);
@@ -974,22 +1249,31 @@ impl TagWindow {
             return;
         };
         *chosen = index;
-        if let Some(before) = self.before_pick.take() {
-            for (field, text) in before {
-                self.put_text(field, &text, window, cx);
+        // What the earlier candidate put in comes out, but not what was
+        // changed by hand since.
+        let texts = self.texts(cx);
+        for picked in std::mem::take(&mut self.before_pick) {
+            if texts.contains(&(picked.field, picked.put)) {
+                self.put_text(picked.field, &picked.before, window, cx);
             }
         }
         let current = self.texts(cx);
         let found = found_fields(&candidate);
         let touched: Vec<Field> = found.iter().map(|(field, _)| *field).collect();
-        self.before_pick = Some(
-            current
-                .iter()
-                .filter(|(field, _)| touched.contains(field))
-                .cloned()
-                .collect(),
-        );
         let plan = plan_fill(&current, &found);
+        self.before_pick = current
+            .iter()
+            .filter(|(field, _)| touched.contains(field))
+            .map(|(field, text)| Picked {
+                field: *field,
+                before: text.clone(),
+                put: plan
+                    .fill
+                    .iter()
+                    .find(|(filled, _)| filled == field)
+                    .map_or_else(|| text.clone(), |(_, value)| value.clone()),
+            })
+            .collect();
         self.changed.clear();
         self.pick_note = Some(pick_summary(plan.fill.len(), plan.offer.len()));
         for (field, value) in plan.fill {
@@ -1034,6 +1318,9 @@ impl TagWindow {
         if ticked {
             self.changed.push(field);
         }
+        if let Some(picked) = self.before_pick.iter_mut().find(|p| p.field == field) {
+            picked.put.clone_from(&text);
+        }
         self.put_text(field, &text, window, cx);
     }
 
@@ -1047,28 +1334,56 @@ impl TagWindow {
 
     /// The cover the area shows: the typed-in change, else what the tracks
     /// have, when they agree.
-    fn cover_view(&self) -> CoverView {
+    fn cover_view(&self) -> CoverView<'_> {
         self.cover_view_after(&self.cover_change)
     }
 
     /// The cover the area would show after `change`.
-    fn cover_view_after(&self, change: &CoverChange) -> CoverView {
+    fn cover_view_after<'a>(&'a self, change: &'a CoverChange) -> CoverView<'a> {
         match change {
-            CoverChange::Replace(bytes) => return CoverView::One(bytes.clone()),
-            CoverChange::Remove => return CoverView::None,
-            CoverChange::Keep => {}
+            CoverChange::Replace(bytes) => CoverView::One(bytes),
+            CoverChange::Remove => CoverView::None,
+            CoverChange::Keep => match &self.own_cover {
+                OwnCover::None => CoverView::None,
+                OwnCover::One(cover) => CoverView::One(&cover.data),
+                OwnCover::Several => CoverView::Several,
+            },
         }
-        let mut covers = self.editable().map(|target| target.fields.cover.as_ref());
-        let Some(first) = covers.next() else {
-            return CoverView::None;
+    }
+
+    /// The files' covers or the typed-in change are others now: what the
+    /// tracks share is worked out again, and the picture is decoded off the
+    /// window's thread.
+    fn cover_changed(&mut self, cx: &mut Context<Self>) {
+        self.own_cover = OwnCover::of(self.editable().map(|target| target.cover.as_ref()));
+        self.picture_run += 1;
+        let run = self.picture_run;
+        let bytes = match self.cover_view() {
+            CoverView::One(bytes) => Some(bytes.to_vec()),
+            _ => None,
         };
-        if covers.any(|cover| cover.map(|c| &c.data) != first.map(|c| &c.data)) {
-            return CoverView::Several;
-        }
-        match first {
-            Some(cover) => CoverView::One(cover.data.clone()),
-            None => CoverView::None,
-        }
+        cx.notify();
+        // The picture before stays until the next is ready, but not when
+        // there is to be none.
+        let Some(bytes) = bytes else {
+            self.picture = None;
+            return;
+        };
+        cx.spawn(
+            async move |this: WeakEntity<TagWindow>, cx: &mut AsyncApp| {
+                let picture = cx
+                    .background_executor()
+                    .spawn(async move { picture::decode(&bytes, picture::FILE_INFO_PIXELS) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.picture_run == run {
+                        this.picture = picture;
+                        cx.notify();
+                    }
+                });
+            },
+        )
+        .detach();
     }
 
     /// A new cover from a picture file: read, made a JPEG of at most
@@ -1081,11 +1396,7 @@ impl TagWindow {
             async move |this: WeakEntity<TagWindow>, cx: &mut AsyncApp| {
                 let made = cx
                     .background_executor()
-                    .spawn(async move {
-                        let bytes = std::fs::read(&path)
-                            .map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
-                        tags::normalize_cover(&bytes).map_err(|e| e.to_string())
-                    })
+                    .spawn(async move { tags::cover_from(&path) })
                     .await;
                 let _ = this.update(cx, |this, cx| this.take_cover(made, cx));
             },
@@ -1099,6 +1410,7 @@ impl TagWindow {
                 self.cover_change = CoverChange::Replace(jpeg);
                 self.covers.let_go();
                 self.notice = None;
+                self.cover_changed(cx);
             }
             Err(why) => self.notice = Some(why),
         }
@@ -1121,7 +1433,10 @@ impl TagWindow {
 
     /// Paste: the picture on the clipboard.
     pub(super) fn paste_cover(&mut self, cx: &mut Context<Self>) {
-        let Some(bytes) = clipboard_image(cx) else {
+        let Some(bytes) = (self.read_clipboard)(cx) else {
+            self.notice =
+                Some("No picture on the clipboard. Copy a picture, then press Paste.".into());
+            cx.notify();
             return;
         };
         cx.spawn(
@@ -1140,7 +1455,7 @@ impl TagWindow {
         if self.editable().next().is_some() {
             self.cover_change = CoverChange::Remove;
             self.covers.let_go();
-            cx.notify();
+            self.cover_changed(cx);
         }
     }
 
@@ -1195,6 +1510,7 @@ impl TagWindow {
         let edit = match self.edit(cx) {
             Ok(edit) => edit,
             Err(why) => {
+                self.quit_when_saved = false;
                 self.notice = Some(why);
                 cx.notify();
                 return;
@@ -1239,13 +1555,18 @@ impl TagWindow {
     /// show the new tags; a file that failed is named.
     fn saved(
         &mut self,
-        results: Vec<(u64, PathBuf, String, Result<(), tags::Error>)>,
+        mut results: Vec<(u64, PathBuf, String, Result<(), tags::Error>)>,
         edit: Edit,
         then_close: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.saving = false;
+        // A file in use by the player itself waits for it.
+        let player = self.player.read(cx);
+        for (_, path, _, result) in &mut results {
+            player.wait_if_held(path, result);
+        }
         let written: Vec<u64> = results
             .iter()
             .filter(|(_, _, _, result)| result.is_ok())
@@ -1266,7 +1587,7 @@ impl TagWindow {
             .iter()
             .filter_map(|(_, _, name, result)| match result {
                 Ok(()) | Err(tags::Error::Busy) => None,
-                Err(error) => Some(format!("Couldn't save {name}: {error}")),
+                Err(error) => Some(error.line(name)),
             })
             .collect();
         let waiting = (!busy.is_empty()).then(|| {
@@ -1286,6 +1607,10 @@ impl TagWindow {
         });
         if failures.is_empty() {
             self.notice = waiting.clone();
+            if self.quit_when_saved {
+                self.leave(Leave::Quit, window, cx);
+                return;
+            }
             if then_close {
                 window.remove_window();
                 return;
@@ -1302,6 +1627,7 @@ impl TagWindow {
                 line.push_str(&format!(" (and {more} more)"));
             }
             self.notice = Some(line);
+            self.quit_when_saved = false;
             cx.notify();
         }
     }
@@ -1318,21 +1644,21 @@ impl TagWindow {
             slot.baseline = text;
             slot.touched = false;
         }
+        let replaced = match &edit.cover {
+            CoverChange::Replace(bytes) => Some(Arc::new(tags::Cover {
+                data: bytes.clone(),
+                mime: "image/jpeg".into(),
+            })),
+            _ => None,
+        };
         for target in self.targets.iter_mut().filter(|target| target.editable()) {
-            match &edit.cover {
-                CoverChange::Keep => {}
-                CoverChange::Remove => target.fields.cover = None,
-                CoverChange::Replace(bytes) => {
-                    target.fields.cover = Some(tags::Cover {
-                        data: bytes.clone(),
-                        mime: "image/jpeg".into(),
-                    })
-                }
+            if edit.cover != CoverChange::Keep {
+                target.cover.clone_from(&replaced);
             }
         }
         self.cover_change = CoverChange::Keep;
-        self.covers.let_go();
-        cx.notify();
+        self.forget_pick();
+        self.cover_changed(cx);
     }
 
     /// Read the tracks again after a save: the boxes show what the files say.
@@ -1352,8 +1678,26 @@ impl TagWindow {
 
     /// Close, Esc: with typed changes it asks first.
     pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_leave(Leave::Close, window, cx);
+    }
+
+    /// Close or quit, asking first about what isn't in the files yet.
+    pub(super) fn request_leave(
+        &mut self,
+        leave: Leave,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Files being written are seen through before the player quits.
+        if self.saving && leave == Leave::Quit {
+            self.quit_when_saved = true;
+            return;
+        }
         if !self.is_dirty() {
-            window.remove_window();
+            self.leave(leave, window, cx);
+            return;
+        }
+        if self.question.is_some() {
             return;
         }
         let count = self.editable().count();
@@ -1362,27 +1706,45 @@ impl TagWindow {
         } else {
             format!("Save changes to {count} tracks?")
         };
-        let answer = window.prompt(
-            PromptLevel::Info,
-            &question,
-            Some("What you typed is not in the files yet."),
+        self.question = Some(confirm::ask(
+            self.scale(cx),
+            question,
+            "What you typed is not in the files yet.".to_string(),
             &["Save", "Don't save", "Cancel"],
+            window,
             cx,
-        );
-        cx.spawn_in(window, async move |this, cx| match answer.await {
-            Ok(0) => {
-                let _ = this.update_in(cx, |this, window, cx| this.save(true, window, cx));
-            }
-            Ok(1) => {
-                let _ = this.update_in(cx, |_, window, _| window.remove_window());
-            }
-            _ => {}
-        })
-        .detach();
+            move |this: &mut TagWindow, answer, window, cx| {
+                this.question = None;
+                match answer {
+                    0 => {
+                        this.quit_when_saved = leave == Leave::Quit;
+                        this.save(true, window, cx);
+                    }
+                    1 => this.leave(leave, window, cx),
+                    _ => {}
+                }
+                cx.notify();
+            },
+        ));
+        cx.notify();
+    }
+
+    /// Whether the question about unsaved changes is open.
+    #[cfg(test)]
+    pub(super) fn is_asking(&self) -> bool {
+        self.question.is_some()
+    }
+
+    fn leave(&mut self, leave: Leave, window: &mut Window, cx: &mut Context<Self>) {
+        window.remove_window();
+        if leave == Leave::Quit {
+            let quit = self.player.read(cx).quit_app;
+            quit(cx);
+        }
     }
 
     fn scale(&self, cx: &App) -> f32 {
-        f32::from(settings_scale(self.player.read(cx).settings.scale)) / 100.
+        fitted_scale(self.player.read(cx).settings.scale, SIZE, self.room)
     }
 
     fn title_strip(&self, scale: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1425,6 +1787,7 @@ impl TagWindow {
             )
             .child(
                 strip_button("tags-close", "icons/close.svg", scale)
+                    .tooltip(tip("Close (Esc)"))
                     .on_click(cx.listener(|this, _, window, cx| this.request_close(window, cx))),
             )
     }
@@ -1522,34 +1885,26 @@ impl TagWindow {
             .child(self.field_box(Field::Lyrics, scale, None, cx))
     }
 
-    /// The properties of the file, read only and selectable (BS40).
     /// The cover, and the buttons that change it (BS45). Dropping a picture
     /// file on it replaces the cover too.
-    fn cover_block(&mut self, scale: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn cover_block(&self, scale: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let u = move |units: f32| px(units * scale);
         let editable = self.editable().next().is_some();
         let view = self.cover_view();
-        let picture = match &view {
-            CoverView::One(bytes) => {
-                let stale = self
-                    .cover_drawn
-                    .as_ref()
-                    .is_none_or(|(known, _)| known != bytes);
-                if stale {
-                    let image = crate::ui::card::cover_image(bytes.clone());
-                    self.cover_drawn = Some((bytes.clone(), image));
-                }
-                self.cover_drawn
-                    .as_ref()
-                    .and_then(|(_, image)| image.clone())
-                    .map(|image| {
-                        img(image)
-                            .flex_none()
-                            .size(u(COVER_SIDE))
-                            .object_fit(ObjectFit::Contain)
-                            .into_any_element()
-                    })
-            }
+        let picture = match view {
+            // The room is taken before the picture is decoded, so what
+            // stands beside it doesn't move.
+            CoverView::One(_) => Some(
+                div()
+                    .flex_none()
+                    .size(u(COVER_SIDE))
+                    .children(
+                        self.picture
+                            .clone()
+                            .map(|picture| img(picture).size_full().object_fit(ObjectFit::Contain)),
+                    )
+                    .into_any_element(),
+            ),
             CoverView::Several => Some(
                 div()
                     .text_size(u(11.))
@@ -1560,7 +1915,6 @@ impl TagWindow {
             CoverView::None => None,
         };
         let beside = self.found_cover_view(scale, cx);
-        let can_paste = editable && clipboard_image(cx).is_some();
         let can_remove = editable && view != CoverView::None;
         div()
             .id("tags-cover")
@@ -1595,7 +1949,7 @@ impl TagWindow {
                             .on_click(cx.listener(|this, _, _, cx| this.choose_cover(cx))),
                     )
                     .child(
-                        button_when(can_paste, "tags-cover-paste")
+                        button_when(editable, "tags-cover-paste")
                             .label("Paste")
                             .xsmall()
                             .on_click(cx.listener(|this, _, _, cx| this.paste_cover(cx))),
@@ -1693,7 +2047,9 @@ impl TagWindow {
             .into_any_element()
     }
 
-    fn side_column(&mut self, scale: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The cover, the properties of the file, read only and selectable
+    /// (BS40), and what Find info found.
+    fn side_column(&self, scale: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let u = move |units: f32| px(units * scale);
         let cover = self.cover_block(scale, cx);
         let found = self.found_list(scale, cx);
@@ -1742,7 +2098,7 @@ impl TagWindow {
         let in_table = self.batch.is_some();
         let table_status = self.batch.as_ref().map(lookup_table::Batch::status);
         let buttons = if in_table {
-            self.table_buttons(scale, cx)
+            self.table_buttons(cx)
         } else {
             let save = button_when(can_save, "tags-save")
                 .label("Save")
@@ -1811,6 +2167,30 @@ impl TagWindow {
             (_, CoverView::One(_)) => "one",
             (_, CoverView::Several) => "several",
         }
+    }
+
+    /// The picture the cover area draws.
+    pub(super) fn drawn_cover(&self) -> Option<Picture> {
+        self.picture.clone()
+    }
+
+    /// The small picture of the found cover offered or taken.
+    pub(super) fn offered_picture(&self) -> Option<Picture> {
+        self.covers.picture()
+    }
+
+    /// How many copies of cover bytes the window holds for its tracks.
+    pub(super) fn cover_copies(&self) -> usize {
+        self.targets
+            .iter()
+            .filter_map(|target| target.cover.as_ref().map(Arc::as_ptr))
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
+    /// Set when the window is gone.
+    pub(super) fn closed_flag(&self) -> Arc<AtomicBool> {
+        self.closed.clone()
     }
 
     /// The fields the pick changed, in `accent` until Save.
@@ -2005,12 +2385,26 @@ impl Render for TagWindow {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .font_family(font)
-            .track_focus(&self.focus_handle)
+            // A press elsewhere leaves the keys with an open question.
+            .when(self.question.is_none(), |root| {
+                root.track_focus(&self.focus_handle)
+            })
             .key_context("TagWindow")
             .on_action(cx.listener(|this, _: &CloseBar, window, cx| this.request_close(window, cx)))
             .child(self.title_strip(scale, cx))
             .child(body)
             .child(self.bottom_bar(scale, cx))
+            // The question holds everything under the title strip.
+            .children(self.question.as_ref().map(|asked| {
+                asked.view.update(cx, |question, _| question.scale = scale);
+                div()
+                    .absolute()
+                    .top(px(STRIP_HEIGHT * scale))
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .child(asked.view.clone())
+            }))
     }
 }
 
@@ -2074,6 +2468,7 @@ mod tests {
             meta,
             refusal: None,
             fields: Fields::default(),
+            cover: None,
             size: Some(size),
             gone: false,
             gain: (Some("-6.2 dB".into()), None),

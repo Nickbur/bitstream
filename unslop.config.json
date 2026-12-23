@@ -1,6 +1,7 @@
 {
     "roots": [
         "src",
+        "crates",
         "scripts",
         "README.md",
         "BUILD.md",
@@ -35,6 +36,7 @@
     "exclude": ["scripts/unslop-check.test.mjs"],
     "copy": [
         "src",
+        "crates",
         "README.md",
         "BUILD.md",
         "CONTRIBUTING.md",

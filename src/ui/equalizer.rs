@@ -58,8 +58,19 @@ pub fn band_label(hz: f32) -> String {
     }
 }
 
+/// A name the user typed, as a native menu is given it: Windows reads one "&"
+/// as the mark of an access key, and two as the character.
+fn menu_text(name: &str, windows: bool) -> String {
+    if windows {
+        name.replace('&', "&&")
+    } else {
+        name.to_string()
+    }
+}
+
 fn preset_item(menu: NativeMenu, name: &str, active: bool, command: PresetCommand) -> NativeMenu {
-    menu.menu_with_check(name.to_string(), active, Box::new(PresetAction(command)))
+    let label = menu_text(name, cfg!(windows));
+    menu.menu_with_check(label, active, Box::new(PresetAction(command)))
 }
 
 /// The presets menu: the built-in presets, the own ones, saving, renaming,
@@ -101,14 +112,12 @@ pub fn presets_menu(eq: &Equalizer) -> NativeMenu {
         let (mut rename, mut delete) = (NativeMenu::new(), NativeMenu::new());
         for preset in &eq.presets {
             let name = preset.name.clone();
+            let label = menu_text(&name, cfg!(windows));
             rename = rename.menu(
-                name.clone(),
+                label.clone(),
                 Box::new(PresetAction(PresetCommand::Rename(name.clone()))),
             );
-            delete = delete.menu(
-                name.clone(),
-                Box::new(PresetAction(PresetCommand::Delete(name))),
-            );
+            delete = delete.menu(label, Box::new(PresetAction(PresetCommand::Delete(name))));
         }
         menu = menu.submenu("Rename", rename).submenu("Delete", delete);
     }
@@ -410,7 +419,7 @@ impl Player {
 mod tests {
     // Named imports: the window's glob import brings GPUI's own `test`
     // attribute along.
-    use super::{band_label, presets_menu, readout};
+    use super::{band_label, menu_text, presets_menu, readout};
     use crate::eq::{BANDS, Equalizer, Slider};
 
     #[test]
@@ -418,6 +427,13 @@ mod tests {
         assert_eq!(readout(Slider::Preamp, -3.), "Preamp -3.0 dB");
         assert_eq!(readout(Slider::Band(1), 4.5), "170 Hz +4.5 dB");
         assert_eq!(readout(Slider::Band(9), 0.), "16 kHz 0.0 dB");
+    }
+
+    #[test]
+    fn an_ampersand_in_a_name_reaches_a_windows_menu_as_typed() {
+        assert_eq!(menu_text("R&B & Soul", true), "R&&B && Soul");
+        assert_eq!(menu_text("R&B & Soul", false), "R&B & Soul");
+        assert_eq!(menu_text("Night", true), "Night");
     }
 
     #[test]

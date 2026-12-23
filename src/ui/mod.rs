@@ -8,11 +8,14 @@
 
 pub mod app;
 pub mod card;
+mod confirm;
 pub mod controls;
 pub mod display;
 pub mod equalizer;
+pub mod from_outside;
 pub mod integration;
 pub mod live;
+pub mod picture;
 pub mod platform;
 pub mod play_state;
 pub mod playlist_ops;
@@ -73,7 +76,8 @@ pub mod layout {
     pub const RIGHT_GLASS: Rect = (186., 8., 254., 52.);
     /// Inside the right glass.
     pub const TITLE: Rect = (10., 7., 234., 20.);
-    pub const INFO: Rect = (10., 31., 234., 14.);
+    /// It reaches closer to the edge than the title: its items need the room.
+    pub const INFO: Rect = (10., 31., 240., 14.);
     /// Under the right glass: the volume wedge takes the room the EQ and PL
     /// buttons left (16 bars 8 wide with gaps of 3), the balance scale sits
     /// at the right edge (spec 3, BS35).
@@ -128,7 +132,8 @@ pub mod layout {
     pub const PL_BUTTON_GAP: f32 = 4.;
     /// One row of the list.
     pub const PL_ROW_HEIGHT: f32 = 18.;
-    /// The strip along the bottom edge that stretches the playlist.
+    /// The strips along the playlist's bottom edge and the window's top edge
+    /// that stretch the playlist.
     pub const PL_GRIP: f32 = 6.;
 
     /// The equalizer section, from its top edge.
@@ -161,7 +166,15 @@ pub enum Drag {
     Equalizer(eq::Slider),
     /// The playlist's bottom edge: where the pointer pressed it, in window
     /// pixels, and the height then, in design units.
-    PlaylistEdge {
+    BottomEdge {
+        from: f32,
+        height: f32,
+    },
+    /// The window's top edge, which stretches the playlist too and keeps the
+    /// window's bottom in place: where the pointer pressed it, in screen
+    /// pixels counted down, since the window moves under it, and the
+    /// playlist's height then, in design units.
+    TopEdge {
         from: f32,
         height: f32,
     },
@@ -253,6 +266,17 @@ impl Track {
     }
 }
 
+/// An edit that waits for its file to be let go.
+pub(crate) struct PendingTags {
+    pub(crate) id: u64,
+    pub(crate) path: PathBuf,
+    pub(crate) edit: crate::tags::Edit,
+    /// Writes that found the file in use once the player had let it go.
+    pub(crate) tries: u32,
+    /// The next try waits until then.
+    pub(crate) not_before: Option<Instant>,
+}
+
 /// The whole window's state. Sections read it; listeners change it.
 pub struct Player {
     pub(crate) settings: Settings,
@@ -281,6 +305,7 @@ pub struct Player {
     pub(crate) engine: Engine,
     pub(crate) playlist: Playlist,
     pub(crate) playlist_path: PathBuf,
+    pub(crate) playlist_writer: crate::playlist::store::Writer,
     /// When the playlist last changed, until it is saved.
     pub(crate) playlist_changed: Option<Instant>,
     /// The track the engine has.
@@ -299,6 +324,13 @@ pub struct Player {
     /// A station being connected, or connected again after it dropped: the
     /// title says so until its sound comes.
     pub(crate) link: Option<Link>,
+    /// How often and when each track played, and how much of the current one
+    /// was heard; a station isn't counted (spec 9, BS61).
+    pub(crate) plays: crate::plays::Plays,
+    pub(crate) plays_path: PathBuf,
+    pub(crate) listening: Option<crate::plays::Listening>,
+    /// The track the engine was given and has neither opened nor refused.
+    pub(crate) loading: Option<from_outside::Loading>,
     /// The track the engine was last told comes next, so it is told again
     /// only when that changes; none until it is told after a track starts.
     pub(crate) next_sent: Option<Option<crate::audio::Track>>,
@@ -337,6 +369,8 @@ pub struct Player {
     /// with no audio, a playlist file that couldn't be saved): it takes the
     /// title's place in `danger` until it runs out.
     pub(crate) notice: Option<(String, Instant)>,
+    /// Lines about data files found unusable at start, waiting for the title.
+    pub(crate) start_notices: std::collections::VecDeque<String>,
 
     pub(crate) eq: Equalizer,
     pub(crate) eq_path: PathBuf,
@@ -360,8 +394,8 @@ pub struct Player {
     /// list shows it where it is instead of centring it.
     pub(crate) hand_pick: bool,
     /// The playing track's cover in the title glass, decoded once per track
-    /// (BS53): its id and the picture, none for a track without one.
-    pub(crate) title_cover: Option<(u64, Option<std::sync::Arc<gpui_kit::Image>>)>,
+    /// (BS53): its id and the pictures, none for a track without one.
+    pub(crate) title_cover: Option<(u64, Option<picture::TitleCover>)>,
     /// The track whose cover is being read.
     pub(crate) title_cover_loading: Option<u64>,
     /// The pointer rests on the cover: its preview shows.
@@ -383,11 +417,30 @@ pub struct Player {
     /// Opens folders in the file manager; the tests put their own here so
     /// no window opens on the screen.
     pub(crate) reveal: fn(&[crate::playlist::Reveal]),
+    /// The home folder the guide for AI agents goes into; a test gives its
+    /// own (spec 8.1).
+    pub(crate) home: Option<PathBuf>,
+    /// What "find-info" found from outside, numbered from 1 for "set-tags
+    /// --found" (spec 8.1); kept until the player quits.
+    pub(crate) found: Vec<crate::lookup::musicbrainz::Candidate>,
+    /// Where "update" asks from outside: the release feed; a test puts its
+    /// own server here.
+    pub(crate) update_feed: crate::update::Feed,
+    /// The newer version the check at launch found (spec 12): Settings,
+    /// About opens with it, ready to install.
+    pub(crate) update_found: Option<crate::update::Available>,
+    /// Moves files to the Recycle Bin; the tests put their own here, so
+    /// nothing of theirs lands in the user's bin.
+    pub(crate) to_bin: fn(&[PathBuf]) -> anyhow::Result<()>,
+    /// Files on their way to the bin: none of them is opened ahead.
+    pub(crate) binning: Vec<PathBuf>,
     /// Writes one file's tags; a test puts its own here.
     pub(crate) write_tags: crate::tags::Writer,
+    /// Ends the program: a test counts it instead.
+    pub(crate) quit_app: fn(&mut gpui_kit::App),
     /// Edits of files that were playing when Save came: written when the
     /// player lets go of them (spec 6.1, BS45).
-    pub(crate) pending_tags: Vec<(u64, PathBuf, crate::tags::Edit)>,
+    pub(crate) pending_tags: Vec<PendingTags>,
     pub(crate) tags_retry_at: Option<Instant>,
     /// When the main section last drew the position.
     pub(crate) position_drawn: Option<Instant>,
@@ -396,6 +449,17 @@ pub struct Player {
     pub(crate) right_view: Entity<live::PlayerPiece>,
     pub(crate) main_view: Entity<live::PlayerPiece>,
     pub(crate) playlist_view: Entity<live::PlayerPiece>,
+    /// The question open over the playlist: the keys and the rows wait for
+    /// its answer.
+    question: Option<confirm::Asked>,
+    /// The engine's status at the last tick.
+    pub(crate) status_seen: crate::audio::Status,
+    /// What the wheel has turned on the volume short of a step, in notches.
+    pub(crate) wheel: f32,
+    /// When the one timer of what moves draws next (`live`), and whether a
+    /// row's name is among it.
+    pub(crate) next_draw: Option<Instant>,
+    pub(crate) row_moves: bool,
     /// How far the scrolling title has moved, in design units, and whether
     /// it moves: only a title too long for its box does.
     pub(crate) title_offset: f32,
@@ -414,6 +478,9 @@ pub struct Player {
     pub(crate) row_pointer: Option<playlist_view::RowPointer>,
     /// Whether the system asks for reduced motion (passport, "Motion").
     pub(crate) reduce_motion: bool,
+    /// Reads that setting from the system; a test puts its own here, so the
+    /// machine it runs on doesn't decide whether the title moves.
+    pub(crate) read_reduce_motion: fn() -> bool,
     /// When the window opened: the paused clock blinks on this beat.
     pub(crate) epoch: Instant,
     /// Previous or Next was pressed: the play state icon shows it for a

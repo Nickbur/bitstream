@@ -230,11 +230,30 @@ mod platform {
     /// through an update and runs the copy just installed, wherever the
     /// copy before it was; with the menu off nothing is written.
     pub fn refresh_in(root: &RegKey, exe: &Path) -> Result<bool> {
-        if first_command(root).is_none() || is_installed_in(root, exe) {
+        if first_command(root).is_none() || is_complete_in(root, exe) {
             return Ok(false);
         }
         write(root, exe)?;
         Ok(true)
+    }
+
+    /// Whether every entry is there as this executable writes it. Checking
+    /// the first alone would miss the extensions a newer version plays that
+    /// the one before didn't.
+    fn is_complete_in(root: &RegKey, exe: &Path) -> bool {
+        let Ok(classes) = root.open_subkey_with_flags(CLASSES, KEY_READ) else {
+            return false;
+        };
+        keys(exe).into_iter().all(|Key { path, values }| {
+            classes
+                .open_subkey_with_flags(&path, KEY_READ)
+                .is_ok_and(|key| {
+                    values.iter().all(|(name, value)| {
+                        key.get_value::<String, _>(name)
+                            .is_ok_and(|found| &found == value)
+                    })
+                })
+        })
     }
 
     pub fn refresh(exe: &Path) -> Result<()> {
@@ -369,6 +388,14 @@ mod tests {
         assert!(platform::refresh_in(&scratch.root, &new).unwrap());
         assert!(platform::is_installed_in(&scratch.root, &new));
         // Already right: nothing written.
+        assert!(!platform::refresh_in(&scratch.root, &new).unwrap());
+        // An extension the copy before didn't have gets its entries.
+        let last = verb_keys().pop().unwrap();
+        scratch
+            .root
+            .delete_subkey_all(format!(r"{CLASSES}\{last}"))
+            .unwrap();
+        assert!(platform::refresh_in(&scratch.root, &new).unwrap());
         assert!(!platform::refresh_in(&scratch.root, &new).unwrap());
     }
 }

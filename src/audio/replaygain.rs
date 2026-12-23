@@ -86,6 +86,42 @@ fn r128(text: &str) -> Option<f32> {
     Some(steps as f32 / 256. + R128_TO_REPLAYGAIN)
 }
 
+/// The ReplayGain in every tag of a file, as lofty reads them. FFmpeg reads
+/// no APEv2 tag at the end of an MP3, where MP3Gain and foobar2000 write it
+/// (spec 9: "in any container"), so a file FFmpeg finds nothing in is asked
+/// again. Only the tags are read, not the sound.
+pub fn of_file(path: &std::path::Path) -> Loudness {
+    use lofty::config::ParseOptions;
+    use lofty::file::TaggedFileExt as _;
+    use lofty::tag::ItemKey;
+
+    let Ok(probe) = lofty::probe::Probe::open(path) else {
+        return Loudness::default();
+    };
+    let Ok(file) = probe
+        .options(ParseOptions::new().read_properties(false))
+        .read()
+    else {
+        return Loudness::default();
+    };
+    let keys = [
+        (ItemKey::ReplayGainTrackGain, "replaygain_track_gain"),
+        (ItemKey::ReplayGainTrackPeak, "replaygain_track_peak"),
+        (ItemKey::ReplayGainAlbumGain, "replaygain_album_gain"),
+        (ItemKey::ReplayGainAlbumPeak, "replaygain_album_peak"),
+    ];
+    let found: Vec<(&str, String)> = file
+        .tags()
+        .iter()
+        .flat_map(|tag| {
+            keys.iter().filter_map(|(key, name)| {
+                tag.get_string(*key).map(|value| (*name, value.to_string()))
+            })
+        })
+        .collect();
+    read(found.iter().map(|(key, value)| (*key, value.as_str())))
+}
+
 /// The loudness tags among a file's tags, by any spelling of their names.
 pub fn read<'a>(tags: impl IntoIterator<Item = (&'a str, &'a str)>) -> Loudness {
     let (mut track, mut track_peak, mut album, mut album_peak) = (None, None, None, None);

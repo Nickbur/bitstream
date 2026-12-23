@@ -44,21 +44,35 @@ pub fn detail(files: usize) -> String {
     )
 }
 
-/// The notice when the move didn't happen.
-pub fn failed(why: &anyhow::Error) -> String {
-    format!(
-        "Couldn't move the files to {}: {why:#}. The playlist keeps them",
-        place()
-    )
+/// The notice when the move failed, after `moved` of the files had gone.
+pub fn failed(why: &anyhow::Error, moved: usize) -> String {
+    let place = place();
+    match moved {
+        0 => format!("Couldn't move the files to {place}: {why:#}. The playlist keeps them"),
+        1 => format!(
+            "Couldn't move all the files to {place}: {why:#}. 1 file went there and left \
+             the playlist"
+        ),
+        moved => format!(
+            "Couldn't move all the files to {place}: {why:#}. {moved} files went there and \
+             left the playlist"
+        ),
+    }
 }
 
 /// The file list as SHFileOperation takes it: each path ends with a NUL, and
-/// one more NUL ends the list.
+/// one more NUL ends the list. A path from a playlist file can carry "/",
+/// which the shell doesn't take reliably, so it gets "\" (as `reveal` does).
 #[cfg(any(windows, test))]
 fn shell_list(files: &[PathBuf]) -> Vec<u16> {
     let mut list = Vec::new();
     for file in files {
-        list.extend(file.as_os_str().to_string_lossy().encode_utf16());
+        list.extend(
+            file.as_os_str()
+                .to_string_lossy()
+                .replace('/', "\\")
+                .encode_utf16(),
+        );
         list.push(0);
     }
     list.push(0);
@@ -112,6 +126,32 @@ pub fn move_to_bin(files: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// Whether a file can go to the Recycle Bin at all: one on a network drive or
+/// a removable one would be deleted for good, after a question nobody sees
+/// when a program from outside asks (spec 8.1). Windows keeps a bin on its
+/// fixed drives only.
+#[cfg(windows)]
+pub fn recyclable(file: &std::path::Path) -> bool {
+    use std::path::Component;
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_FIXED: u32 = 3;
+    let Some(Component::Prefix(prefix)) = file.components().next() else {
+        return false;
+    };
+    let root: Vec<u16> = format!("{}\\", prefix.as_os_str().to_string_lossy())
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: `root` ends with a zero and outlives the call.
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_FIXED }
+}
+
+/// The Trash takes a file from any disk the user can write to.
+#[cfg(not(windows))]
+pub fn recyclable(_file: &std::path::Path) -> bool {
+    true
+}
+
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn move_to_bin(_files: &[PathBuf]) -> Result<()> {
     anyhow::bail!("this system has no bin Bitstream knows")
@@ -120,6 +160,16 @@ pub fn move_to_bin(_files: &[PathBuf]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn a_file_on_the_system_drive_can_go_to_the_bin_and_one_on_a_share_cannot() {
+        assert!(recyclable(&std::env::temp_dir().join("Obijmy.mp3")));
+        assert!(!recyclable(std::path::Path::new(
+            r"\\nas.example.com\music\Obijmy.mp3"
+        )));
+        assert!(!recyclable(std::path::Path::new("Obijmy.mp3")));
+    }
 
     #[test]
     fn the_question_names_how_many_files_go_and_where() {
@@ -138,7 +188,10 @@ mod tests {
         assert!(detail(1).ends_with("can bring it back."));
         assert!(detail(3).starts_with("They leave the playlist too"));
         assert!(detail(3).ends_with("can bring them back."));
-        assert!(failed(&anyhow::anyhow!("access denied")).contains("access denied"));
+        let why = anyhow::anyhow!("access denied");
+        assert!(failed(&why, 0).contains("access denied. The playlist keeps them"));
+        assert!(failed(&why, 1).contains("1 file went there"));
+        assert!(failed(&why, 2).contains("2 files went there"));
     }
 
     #[test]
@@ -152,5 +205,8 @@ mod tests {
             .collect();
         assert_eq!(list, text);
         assert_eq!(shell_list(&[]), [0]);
+        let from_a_playlist = shell_list(&[PathBuf::from("D:/Music/sub/a.mp3")]);
+        let shell: Vec<u16> = r"D:\Music\sub\a.mp3".encode_utf16().chain([0, 0]).collect();
+        assert_eq!(from_a_playlist, shell, "the shell gets backslashes");
     }
 }

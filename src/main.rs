@@ -26,6 +26,7 @@ mod lookup;
 mod media;
 mod placement;
 mod playlist;
+mod plays;
 mod reopen;
 mod resume;
 mod reveal;
@@ -34,6 +35,7 @@ mod scenario;
 #[cfg(all(test, windows))]
 mod scratch_registry;
 mod settings;
+mod skill;
 mod system_media;
 mod tags;
 mod text;
@@ -54,17 +56,21 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use system_media::SystemMedia;
 use tray_icon::TrayIconEvent;
 use tray_icon::menu::MenuEvent;
 use ui::card::{self, Card, CardText};
+use ui::from_outside::Callers;
+use ui::picture::{self, Picture};
 use ui::{Player, platform, theme};
 use window_frame::{Frame, Opening};
 
 /// How long `--quit` waits.
 const QUIT_WAIT: Duration = Duration::from_secs(20);
+/// How long the player waits to quit when a caller asks: its answer goes
+/// out first.
+const QUIT_AFTER_ANSWER: Duration = Duration::from_millis(300);
 
 /// How often the main loop looks at the tray, the hotkeys, the media keys, a
 /// second launch and `--quit`, while the tray icon stands still.
@@ -186,8 +192,13 @@ fn wait_for_exit(instance_id: &str, timeout: Duration) -> bool {
 struct Requests {
     show: bool,
     quit: bool,
+    /// The quit came from the tray's menu, so the player may ask about
+    /// unsaved changes first.
+    quit_by_user: bool,
     /// Playback commands, in order.
     playback: Vec<Playback>,
+    /// Where the system media panel's slider was let go, the last time.
+    seek: Option<f64>,
     open: Vec<Open>,
 }
 
@@ -195,10 +206,22 @@ impl Requests {
     fn add(&mut self, request: Request) {
         match request {
             Request::Show => self.show = true,
-            Request::Quit => self.quit = true,
+            Request::Quit => {
+                self.quit = true;
+                self.quit_by_user = true;
+            }
             Request::Playback(playback) => self.playback.push(playback),
+            Request::Seek(secs) => self.seek = Some(secs),
             Request::Open(open) => self.open.push(open),
         }
+    }
+}
+
+impl Requests {
+    /// A quit nobody can answer a question about: `bitstream --quit` waits
+    /// for the player to be gone.
+    fn quits_at_once(&self) -> bool {
+        self.quit && !self.quit_by_user
     }
 }
 
@@ -261,7 +284,7 @@ fn opening(settings: &Settings, cx: &App) -> Opening {
 /// Open the track-change card by the tray (spec 2, BS9).
 fn open_card(
     text: CardText,
-    cover: Option<Arc<Image>>,
+    cover: Option<Picture>,
     scale: f32,
     cx: &mut App,
 ) -> Task<Result<WindowHandle<Card>>> {
@@ -323,6 +346,7 @@ struct Outside {
 }
 
 fn main() -> Result<()> {
+    let started = std::time::SystemTime::now();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     // A debug build opens a prepared state with `--scenario <name>`
     // (spec 13), on data of its own.
@@ -345,6 +369,28 @@ fn main() -> Result<()> {
             explorer::refresh(&exe)?;
         }
         return Ok(());
+    }
+    // The guide for AI agents, for the installer and the uninstaller
+    // (spec 8.1, BS64).
+    if launch.register_skill || launch.remove_skill {
+        if let (Some(home), Some(program)) = (outside::skill::home(), skill::program()) {
+            if launch.remove_skill {
+                // The uninstaller removes the file types and the menu in the
+                // same run: a guide that can't go doesn't keep them.
+                if let Err(e) = skill::put(false, &home, &program) {
+                    log::warn!("cannot remove the guide for AI agents: {e}");
+                }
+            } else {
+                let dirs = config::project_dirs()?;
+                let settings_path = config::settings_path(&config::data_dir(&dirs)?);
+                let mut settings = Settings::load(&settings_path);
+                skill::keep(&mut settings, &home, &program, true);
+                settings.save(&settings_path)?;
+            }
+        }
+        if !(launch.remove_file_types || launch.remove_explorer_menu) {
+            return Ok(());
+        }
     }
     if launch.remove_file_types || launch.remove_explorer_menu {
         #[cfg(windows)]
@@ -395,7 +441,7 @@ fn main() -> Result<()> {
     // Requests left from before this instance started are stale.
     let _ = std::fs::remove_file(&show_request);
     let _ = std::fs::remove_file(&quit_request);
-    let _ = instance::take(&data_dir);
+    instance::drop_stale(&data_dir, started);
 
     init_logging(&data_dir);
     let ffmpeg = audio::ffmpeg::Libraries::loaded();
@@ -407,27 +453,39 @@ fn main() -> Result<()> {
     if !ffmpeg.is_lgpl() {
         log::error!("this FFmpeg build is not LGPL: {}", ffmpeg.configuration);
     }
+    // Commands from agents, scripts and other programs (spec 8.1). Without
+    // the channel the player works as ever, only out of their reach.
+    let door = if config::sandboxed() {
+        None
+    } else {
+        outside::Door::open(commands::APP.id)
+            .inspect_err(|e| log::error!("cannot take commands from outside: {e}"))
+            .ok()
+    };
     let settings_path = config::settings_path(&data_dir);
-    let settings = Settings::load(&settings_path);
-
-    // The launch check (spec 12), only with its switch on.
-    if settings.update_check {
-        std::thread::Builder::new()
-            .name("bitstream-updates".into())
-            .spawn(|| {
-                let feed = update::Feed::official();
-                if let Some(found) = update::check_at_launch(&feed, true, env!("CARGO_PKG_VERSION"))
-                {
-                    log::info!("Bitstream {} is out", found.version);
-                }
-            })?;
+    let mut settings = Settings::load(&settings_path);
+    // A copy that no installer set up writes the guide for AI agents on its
+    // first start; a debug build or a scenario never does.
+    if !cfg!(debug_assertions)
+        && !config::sandboxed()
+        && let (Some(home), Some(program)) = (outside::skill::home(), skill::program())
+        && skill::keep(&mut settings, &home, &program, false)
+        && let Err(e) = settings.save(&settings_path)
+    {
+        log::warn!("cannot save the settings: {e:#}");
     }
+
+    // The launch check (spec 12), only with its switch on; it runs once the
+    // window is there.
+    let update_check = settings.update_check;
 
     #[cfg(debug_assertions)]
     let minimized = launch.minimized || scenario::running().is_some_and(|stage| stage.hidden);
     #[cfg(not(debug_assertions))]
     let minimized = launch.minimized;
     let open = launch.open;
+    // Files given at launch play instead of the track the player stopped on.
+    let files_to_play = open.play && !open.files.is_empty();
     let application = gpui_kit::application().with_assets(assets::Assets);
     // macOS hands files opened from Finder to the app as an event, on the
     // first launch as well as later ones (spec 8).
@@ -490,13 +548,27 @@ fn main() -> Result<()> {
             show: !minimized || !has_tray,
             ..Default::default()
         };
+        // Commands that start the player come before its first look at the
+        // window: they hear how it opened.
+        let starts_hidden = !options.show;
 
         let window_slot: WindowSlot = Rc::new(RefCell::new(None));
         let media: Rc<RefCell<Option<SystemMedia>>> = Rc::new(RefCell::new(None));
         let slot = window_slot.clone();
         let media_slot = media.clone();
         let task = gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| Player::new(window, cx, settings, data_dir.clone(), has_tray, open))
+            cx.new(|cx| {
+                let mut player = Player::new(
+                    window,
+                    cx,
+                    settings,
+                    data_dir.clone(),
+                    has_tray,
+                    files_to_play,
+                );
+                player.out_of_sight = starts_hidden;
+                player
+            })
         });
         cx.spawn(async move |cx: &mut AsyncApp| match task.await {
             Ok((handle, player)) => {
@@ -520,6 +592,22 @@ fn main() -> Result<()> {
                         player.update(cx, |player, cx| player.begin_scenario(stage, window, cx));
                     });
                 }
+                if update_check {
+                    let player = player.clone();
+                    cx.spawn(async move |cx: &mut AsyncApp| {
+                        let found = cx
+                            .background_spawn(async {
+                                let feed = update::Feed::official();
+                                update::check_at_launch(&feed, true, env!("CARGO_PKG_VERSION"))
+                            })
+                            .await;
+                        if let Some(found) = found {
+                            log::info!("Bitstream {} is out", found.version);
+                            player.update(cx, |player, _| player.update_found = Some(found));
+                        }
+                    })
+                    .detach();
+                }
                 *slot.borrow_mut() = Some((handle, player));
             }
             Err(e) => {
@@ -537,6 +625,16 @@ fn main() -> Result<()> {
         cx.spawn(async move |cx: &mut AsyncApp| {
             let mut started = false;
             let mut outside = Outside::default();
+            // This launch's own files join the batch first: Explorer starts
+            // one process per selected file, and the others' files reach the
+            // batch as requests (spec 8), so all of them are gathered into one
+            // and the first selected plays.
+            let mut launch_files = Some(open).filter(|open| !open.files.is_empty());
+            let mut callers = Callers::default();
+            // A show the window couldn't take at the last look.
+            let mut show_held = false;
+            // A caller asked the player to quit: after its answer is out.
+            let mut quit_at: Option<Instant> = None;
             loop {
                 let wait = if outside.animating { tray::FRAME } else { POLL };
                 cx.background_executor().timer(wait).await;
@@ -551,33 +649,44 @@ fn main() -> Result<()> {
                     requests.add(request);
                 }
                 let now = Instant::now();
-                for open in instance::take(&data_dir)
+                for open in launch_files
+                    .take()
                     .into_iter()
+                    .chain(instance::take(&data_dir))
                     .chain(requests.open.drain(..))
                 {
                     outside.batch.push(open, now);
                 }
-                if requests.quit {
+                if requests.quits_at_once() || quit_at.is_some_and(|at| Instant::now() >= at) {
                     cx.update(|cx| cx.quit());
                     break;
+                }
+                if requests.quit_by_user {
+                    cx.update(ui::app::request_quit);
                 }
                 let Some((handle, player)) = window_slot.borrow().clone() else {
                     continue;
                 };
-                if requests.show {
-                    match handle.update(cx, |_, window, cx| {
-                        platform::show_window(window, cx);
-                        platform::native(window)
-                    }) {
-                        Ok(native) => platform::restore(native),
-                        Err(e) => log::warn!("cannot show the window: {e}"),
-                    }
+                let calls = door.as_ref().map_or_else(Vec::new, outside::Door::calls);
+                let wants = callers.serve_through(handle, &player, calls, cx);
+                requests.show |= wants.show;
+                requests.show |= std::mem::take(&mut show_held);
+                if wants.quit {
+                    quit_at = Some(Instant::now() + QUIT_AFTER_ANSWER);
+                }
+                // A window the system holds (its menu, a drag of its frame)
+                // comes up at the next look.
+                if requests.show && !platform::bring_up(handle, cx) {
+                    show_held = true;
                 }
                 let opened = outside.batch.ready(now);
                 let state = cx.update(|cx| {
                     player.update(cx, |player, cx| {
                         for playback in requests.playback {
                             player.playback(playback, cx);
+                        }
+                        if let Some(secs) = requests.seek {
+                            player.seek_in_track(secs, cx);
                         }
                         if let Some(open) = opened {
                             player.open(open, cx);
@@ -684,10 +793,13 @@ async fn show_card(
         outside.card_for = None;
         let until = Instant::now() + card_time();
         let cover = match state.cover_file.clone() {
-            Some(file) => cx
-                .background_spawn(async move { media::cover(&file) })
+            Some(file) => {
+                cx.background_spawn(async move {
+                    media::cover(&file)
+                        .and_then(|bytes| picture::decode(&bytes, picture::CARD_PIXELS))
+                })
                 .await
-                .and_then(card::cover_image),
+            }
             None => None,
         };
         // A card up already takes the new words in place when its size
@@ -810,6 +922,7 @@ mod tests {
         let second = take_requests(None, &show, &quit);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(first.show && first.quit);
+        assert!(first.quits_at_once(), "`--quit` is waited for");
         assert!(
             !second.show && !second.quit,
             "each request file is consumed"
@@ -830,8 +943,20 @@ mod tests {
         assert!(requests.show && !requests.quit);
         assert_eq!(requests.playback, [Playback::Next, Playback::Stop]);
         assert_eq!(requests.open, [open]);
+        assert!(!requests.quits_at_once(), "nothing asked to quit");
         requests.add(Request::Quit);
         assert!(requests.quit);
+        assert!(
+            !requests.quits_at_once(),
+            "the tray's Quit may be asked about"
+        );
+        requests.add(Request::Seek(12.));
+        requests.add(Request::Seek(40.5));
+        assert_eq!(
+            requests.seek,
+            Some(40.5),
+            "the last place the slider was let go"
+        );
     }
 
     #[test]

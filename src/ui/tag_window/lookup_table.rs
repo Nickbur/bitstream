@@ -10,9 +10,9 @@
 
 use super::found_cover::FoundCover;
 use super::{PathBuf, TagWindow, Target, found_fields, same_value};
-use crate::lookup::Note;
 use crate::lookup::batch::{self, Job, Outcome};
 use crate::lookup::musicbrainz::{self, Candidate};
+use crate::lookup::{self, Note};
 use crate::tags::{self, Edit, Fields};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::ButtonVariants as _;
@@ -132,6 +132,11 @@ impl Batch {
             .join(". ")
     }
 
+    /// The window is closing: the search stops before its next request.
+    pub(super) fn stop(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
     /// The search or the covers are still on their way.
     fn is_busy(&self) -> bool {
         self.running || self.rows.iter().any(|row| row.cover.is_wanted())
@@ -140,7 +145,7 @@ impl Batch {
 
 /// What writing a found candidate does to one track: it fills the fields the
 /// track has empty, and replaces the ones that differ only when `replace`.
-pub(super) fn edit_for(candidate: &Candidate, fields: &Fields, replace: bool) -> Edit {
+pub(crate) fn edit_for(candidate: &Candidate, fields: &Fields, replace: bool) -> Edit {
     let mut edit = Edit::default();
     for (field, found) in found_fields(candidate) {
         let have = field.of(fields).unwrap_or_default();
@@ -272,6 +277,7 @@ impl TagWindow {
         batch.running = true;
         let (client, pacing, sound) =
             (self.client.clone(), self.pacing.clone(), self.sound.clone());
+        let run = cancel.clone();
         let (sender, receiver) = std::sync::mpsc::channel::<Option<(usize, Outcome)>>();
         cx.spawn_in(window, async move |this, cx| {
             let worker = cx.background_executor().spawn(async move {
@@ -281,7 +287,7 @@ impl TagWindow {
                     sound.as_ref(),
                     &cancel,
                     &*pacing.pace,
-                    &*pacing.pause,
+                    &lookup::cancellable(&cancel, &*pacing.pause),
                     &mut |index, outcome| {
                         let _ = sender.send(Some((index, outcome)));
                     },
@@ -298,19 +304,11 @@ impl TagWindow {
                     }
                 }
                 if !answers.is_empty() || done {
-                    let indices = indices.clone();
-                    let _ = this.update(cx, |this, cx| {
-                        for (index, outcome) in answers {
-                            this.table_answer(indices[index], outcome);
-                        }
-                        if done && let Some(batch) = this.batch.as_mut() {
-                            batch.running = false;
-                            batch.busy = false;
-                            batch.listening = false;
-                        }
-                        this.load_covers(cx);
-                        cx.notify();
-                    });
+                    let answers = answers
+                        .into_iter()
+                        .map(|(index, outcome)| (indices[index], outcome))
+                        .collect();
+                    let _ = this.update(cx, |this, cx| this.table_answers(&run, answers, done, cx));
                 }
                 if done {
                     break;
@@ -324,6 +322,34 @@ impl TagWindow {
             worker.await;
         })
         .detach();
+    }
+
+    /// What a run heard, by row. An older run's answers are dropped: the
+    /// rows and the count are another search's now.
+    fn table_answers(
+        &mut self,
+        run: &Arc<AtomicBool>,
+        answers: Vec<(usize, Outcome)>,
+        done: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .batch
+            .as_ref()
+            .is_some_and(|batch| Arc::ptr_eq(&batch.cancel, run))
+        {
+            return;
+        }
+        for (index, outcome) in answers {
+            self.table_answer(index, outcome);
+        }
+        if done && let Some(batch) = self.batch.as_mut() {
+            batch.running = false;
+            batch.busy = false;
+            batch.listening = false;
+        }
+        self.load_covers(cx);
+        cx.notify();
     }
 
     fn table_answer(&mut self, index: usize, outcome: Outcome) {
@@ -481,7 +507,7 @@ impl TagWindow {
                 let edit = Edit {
                     cover: row
                         .cover
-                        .change_for(target.fields.cover.as_ref(), batch.replace_existing),
+                        .change_for(target.cover.as_deref(), batch.replace_existing),
                     ..edit_for(
                         &row.candidates[row.chosen],
                         &target.fields,
@@ -516,8 +542,18 @@ impl TagWindow {
         .detach();
     }
 
-    fn table_saved(&mut self, results: Vec<Written>, window: &mut Window, cx: &mut Context<Self>) {
+    fn table_saved(
+        &mut self,
+        mut results: Vec<Written>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.saving = false;
+        let player = self.player.read(cx);
+        let quit = player.quit_app;
+        for (_, path, _, _, result) in &mut results {
+            player.wait_if_held(path, result);
+        }
         let written: Vec<u64> = results
             .iter()
             .filter(|(_, _, _, _, result)| result.is_ok())
@@ -537,7 +573,7 @@ impl TagWindow {
             .iter()
             .filter_map(|(_, _, name, _, result)| match result {
                 Ok(()) | Err(tags::Error::Busy) => None,
-                Err(error) => Some(format!("Couldn't save {name}: {error}")),
+                Err(error) => Some(error.line(name)),
             })
             .collect();
         let waiting = busy_names
@@ -549,6 +585,11 @@ impl TagWindow {
         });
         self.notice = failures.first().cloned().or(waiting);
         self.batch = None;
+        if std::mem::take(&mut self.quit_when_saved) && failures.is_empty() {
+            window.remove_window();
+            quit(cx);
+            return;
+        }
         self.reread(window, cx);
     }
 
@@ -726,8 +767,7 @@ impl TagWindow {
     }
 
     /// The buttons at the bottom while the table shows.
-    pub(super) fn table_buttons(&self, scale: f32, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let _ = scale;
+    pub(super) fn table_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let busy = self.batch.as_ref().is_some_and(Batch::is_busy);
         let mut buttons = Vec::new();
         if busy {
@@ -797,6 +837,26 @@ impl TagWindow {
                 (row.name.clone(), state, row.ticked)
             })
             .collect()
+    }
+
+    /// Deliver a run's answers to the table, as its worker would.
+    pub(in crate::ui) fn hear(
+        &mut self,
+        run: &Arc<AtomicBool>,
+        answers: Vec<(usize, Outcome)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.table_answers(run, answers, true, cx);
+    }
+
+    /// The small pictures the table's rows draw.
+    pub(in crate::ui) fn table_pictures(&self) -> Vec<crate::ui::picture::Picture> {
+        let rows = self.batch.iter().flat_map(|batch| &batch.rows);
+        rows.filter_map(|row| match &row.cover {
+            FoundCover::Ready { small, .. } => small.clone(),
+            _ => None,
+        })
+        .collect()
     }
 
     pub(in crate::ui) fn table_status(&self) -> Option<String> {

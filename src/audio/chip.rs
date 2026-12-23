@@ -68,15 +68,30 @@ impl End {
 
 /// A file's bytes; a VGZ file is a gzip-compressed VGM, unpacked here.
 fn read(path: &Path) -> Result<Vec<u8>, LoadError> {
-    let data = std::fs::read(path).map_err(|e| LoadError::Unreadable(e.to_string()))?;
+    let file = std::fs::File::open(path).map_err(|e| LoadError::Unreadable(e.to_string()))?;
+    let data = at_most(file, LARGEST)?;
     if !data.starts_with(&[0x1F, 0x8B]) {
         return Ok(data);
     }
-    let mut unpacked = Vec::new();
-    flate2::read::GzDecoder::new(data.as_slice())
-        .read_to_end(&mut unpacked)
+    at_most(flate2::read::GzDecoder::new(data.as_slice()), LARGEST)
+}
+
+/// The largest chip music file, unpacked: the biggest VGMs, with their
+/// sampled drums, stay far below it. A few kilobytes of gzip can unpack to
+/// gigabytes, and a file named like chip music may be anything.
+const LARGEST: u64 = 64 << 20;
+
+/// All of `reader`, or Damaged when it holds more than `limit` bytes.
+fn at_most(reader: impl Read, limit: u64) -> Result<Vec<u8>, LoadError> {
+    let mut data = Vec::new();
+    reader
+        .take(limit + 1)
+        .read_to_end(&mut data)
         .map_err(|_| LoadError::Damaged)?;
-    Ok(unpacked)
+    if data.len() as u64 > limit {
+        return Err(LoadError::Damaged);
+    }
+    Ok(data)
 }
 
 /// Load a file with the titles and lengths of the NEZplug `.m3u` of the same
@@ -418,5 +433,19 @@ mod tests {
         assert_eq!(describe(&path), None);
         let path = write("junk.vgz", &[0x1F, 0x8B, 1, 2, 3]);
         assert_eq!(Chip::open(&path, 0, 48_000).err(), Some(LoadError::Damaged));
+    }
+
+    #[test]
+    fn a_file_is_read_whole_only_up_to_the_largest_chip_music() {
+        assert_eq!(at_most(&[7u8; 10][..], 10), Ok(vec![7; 10]));
+        assert_eq!(at_most(&[7u8; 11][..], 10), Err(LoadError::Damaged));
+        // A gzip of zeros that unpacks past the limit is refused unread.
+        let mut packed = Vec::new();
+        let mut encoder =
+            flate2::write::GzEncoder::new(&mut packed, flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, &vec![0u8; 1 << 16]).unwrap();
+        encoder.finish().unwrap();
+        let reader = flate2::read::GzDecoder::new(packed.as_slice());
+        assert_eq!(at_most(reader, 1 << 10), Err(LoadError::Damaged));
     }
 }

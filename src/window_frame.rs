@@ -103,9 +103,12 @@ fn standing(window: &Window) -> Option<Bounds<Pixels>> {
     })
 }
 
+/// Elsewhere GPUI tells the bounds of the whole window, its title bar included,
+/// but opens a window by the area inside it; kept whole, every start would add a
+/// title bar to the height.
 #[cfg(not(windows))]
-fn standing(_: &Window) -> Option<Bounds<Pixels>> {
-    None
+fn standing(window: &Window) -> Option<Bounds<Pixels>> {
+    Some(Bounds::new(window.bounds().origin, window.viewport_size()))
 }
 
 impl Frame {

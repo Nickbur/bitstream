@@ -4,15 +4,66 @@
 
 use reqwest::StatusCode;
 use reqwest::blocking::{Client, Response};
+use std::fmt;
+use std::io::Read;
 use std::time::Duration;
+
+/// No search answer comes near this many bytes.
+pub const MOST_TEXT: u64 = 16 * 1024 * 1024;
+
+/// Why an answer's body couldn't be taken.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// The connection gave way while it came.
+    Broken(String),
+    /// It is larger than the most bytes taken: a part of it is no answer.
+    TooLong(u64),
+}
+
+impl fmt::Display for Trouble {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Trouble::Broken(why) => f.write_str(why),
+            Trouble::TooLong(most) => write!(f, "it is larger than {} MB", most / (1024 * 1024)),
+        }
+    }
+}
+
+/// The body of an answer of at most `most` bytes.
+pub fn body(response: Response, most: u64) -> Result<Vec<u8>, Trouble> {
+    let mut body = Vec::new();
+    response
+        .take(most + 1)
+        .read_to_end(&mut body)
+        .map_err(|error| Trouble::Broken(error.to_string()))?;
+    if body.len() as u64 > most {
+        return Err(Trouble::TooLong(most));
+    }
+    Ok(body)
+}
+
+/// [`body`] as text.
+pub fn text(response: Response, most: u64) -> Result<String, Trouble> {
+    body(response, most).map(|body| String::from_utf8_lossy(&body).into_owned())
+}
 
 /// The HTTP client the updater brings (`reqwest`), under Bitstream's name.
 pub fn client(timeout: Duration) -> reqwest::Result<Client> {
+    // The services and the archive's redirects are all https. A test's server
+    // on this machine speaks plain http.
+    client_with(timeout, !cfg!(test))
+}
+
+fn client_with(timeout: Duration, https_only: bool) -> reqwest::Result<Client> {
     let agent = format!(
         "Bitstream/{} ( https://burakov.net )",
         env!("CARGO_PKG_VERSION")
     );
-    Client::builder().user_agent(agent).timeout(timeout).build()
+    Client::builder()
+        .user_agent(agent)
+        .timeout(timeout)
+        .https_only(https_only)
+        .build()
 }
 
 /// Whether the answer means "not now": too many requests, or a server that
@@ -91,6 +142,29 @@ mod tests {
         let fine = client.get(&address).send().unwrap();
         assert!(!is_busy(fine.status()));
         assert_eq!(retry_after(&fine), None);
+        served.join().unwrap();
+    }
+
+    #[test]
+    fn outside_tests_plain_http_is_refused() {
+        let client = client_with(Duration::from_secs(5), true).unwrap();
+        let refused = client.get("http://127.0.0.1:9/").send().unwrap_err();
+        assert!(refused.is_builder(), "{refused:?}");
+    }
+
+    #[test]
+    fn an_answer_past_the_limit_is_an_error_and_not_cut_short() {
+        let answer =
+            || b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nabcde".to_vec();
+        let (address, served) = serve(vec![answer(), answer()]);
+        let client = client(Duration::from_secs(5)).unwrap();
+        let ask = || client.get(&address).send().unwrap();
+        assert_eq!(text(ask(), 5).as_deref(), Ok("abcde"));
+        assert_eq!(text(ask(), 4), Err(Trouble::TooLong(4)));
+        assert_eq!(
+            Trouble::TooLong(MOST_TEXT).to_string(),
+            "it is larger than 16 MB"
+        );
         served.join().unwrap();
     }
 

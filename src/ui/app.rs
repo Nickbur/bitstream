@@ -4,6 +4,7 @@
 use super::equalizer::PresetAction;
 use super::live::{Piece, PlayerPiece};
 use super::playlist_ops::{Insert, ListAction};
+use super::tag_window::Leave;
 use super::theme::{BODY, TEXT, hsla};
 use super::vis_menu::SetVis;
 use super::{Bar, Player, platform};
@@ -14,6 +15,7 @@ use crate::settings::{DEFAULT_SCALE, Settings, step_scale};
 use crate::vis::{Analyzer, Bars, FFT_SIZE};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -26,6 +28,8 @@ const MOTION_CHECK: Duration = Duration::from_secs(5);
 /// The key context of the player window, so its one-letter keys never fire
 /// in a text field of another window.
 const KEY_CONTEXT: &str = "Player";
+/// The same window while a question is open: none of its keys fire.
+const ASKING_CONTEXT: &str = "PlayerAsking";
 
 actions!(
     bitstream,
@@ -85,12 +89,53 @@ actions!(bitstream, [HideApp, HideOtherApps, ShowAllApps]);
 /// Install the keys that work in the window (spec 7), and Quit, which every
 /// menu reaches.
 pub fn bind_keys(cx: &mut App) {
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| request_quit(cx));
     cx.bind_keys(window_bindings());
+    super::confirm::bind_keys(cx);
+}
+
+/// The player, for what reaches the whole program: Quit.
+struct CurrentPlayer(WeakEntity<Player>);
+
+impl Global for CurrentPlayer {}
+
+/// Quit as the user asked (menu, Cmd+Q, the tray): File info with typed
+/// changes comes up and asks first, as its Close does (spec 6.1).
+pub fn request_quit(cx: &mut App) {
+    // Deferred: it may be asked from inside the player or the window it is
+    // about.
+    cx.defer(|cx| {
+        let Some(player) = cx
+            .try_global::<CurrentPlayer>()
+            .and_then(|current| current.0.upgrade())
+        else {
+            cx.quit();
+            return;
+        };
+        let (open, quit) = {
+            let player = player.read(cx);
+            (player.tag_window.clone(), player.quit_app)
+        };
+        let unsaved = open
+            .and_then(|(handle, view)| Some((handle, view.upgrade()?)))
+            .filter(|(_, view)| view.read(cx).holds_unsaved());
+        let Some((handle, view)) = unsaved else {
+            quit(cx);
+            return;
+        };
+        cx.activate(true);
+        let asked = handle.update(cx, |_, window, cx| {
+            window.activate_window();
+            view.update(cx, |tags, cx| tags.request_leave(Leave::Quit, window, cx));
+        });
+        if asked.is_err() {
+            quit(cx);
+        }
+    });
 }
 
 /// The window's keys (spec 7). On macOS the Ctrl combinations use Cmd.
-fn window_bindings() -> Vec<KeyBinding> {
+pub(super) fn window_bindings() -> Vec<KeyBinding> {
     let mut bindings = vec![
         KeyBinding::new("z", Previous, Some(KEY_CONTEXT)),
         KeyBinding::new("x", Play, Some(KEY_CONTEXT)),
@@ -189,19 +234,20 @@ impl Player {
         settings: Settings,
         data_dir: PathBuf,
         has_tray: bool,
-        open: crate::instance::Open,
+        files_to_play: bool,
     ) -> Self {
         // Alt+F4 and the system menu's Close hide the window like the close
         // button does.
         window.on_window_should_close(cx, move |window, cx| {
             if has_tray {
                 platform::hide_window(window, cx);
-                false
             } else {
-                cx.quit();
-                true
+                request_quit(cx);
             }
+            // The window stays until the player really quits.
+            false
         });
+        cx.set_global(CurrentPlayer(cx.weak_entity()));
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
@@ -287,6 +333,7 @@ impl Player {
 
         let playlist_path = crate::config::playlist_path(&data_dir);
         let eq_path = crate::config::equalizer_path(&data_dir);
+        let plays_path = crate::config::plays_path(&data_dir);
         let mut playlist = Playlist::default();
         let (entries, round) = store::load_with_round(&playlist_path);
         playlist.append(entries);
@@ -317,6 +364,7 @@ impl Player {
             engine,
             playlist,
             playlist_path,
+            playlist_writer: Default::default(),
             playlist_changed: None,
             track: None,
             track_came: Advance::User,
@@ -337,12 +385,17 @@ impl Player {
             reader_dirty: true,
             reader_view: Vec::new(),
             notice: None,
+            start_notices: Default::default(),
             eq: Equalizer::load(&eq_path),
             eq_path,
             eq_sent: None,
             error: None,
             stream_title: None,
             link: None,
+            plays: crate::plays::Plays::load(&plays_path),
+            plays_path,
+            listening: None,
+            loading: None,
             next_sent: None,
             shuffle_draw: fastrand::u64(..),
             analyzer: Analyzer::new(),
@@ -362,7 +415,14 @@ impl Player {
             lookup_covers: None,
             seek_hold: None,
             reveal: crate::reveal::show,
+            home: outside::skill::home(),
+            found: Vec::new(),
+            update_feed: crate::update::Feed::official(),
+            update_found: None,
+            to_bin: crate::trash::move_to_bin,
+            binning: Vec::new(),
             write_tags: crate::tags::write,
+            quit_app: |cx| cx.quit(),
             pending_tags: Vec::new(),
             tags_retry_at: None,
             position_drawn: None,
@@ -370,6 +430,11 @@ impl Player {
             right_view: cx.new(|_| PlayerPiece::new(weak.clone(), Piece::Right)),
             main_view: cx.new(|_| PlayerPiece::new(weak.clone(), Piece::Main)),
             playlist_view: cx.new(|_| PlayerPiece::new(weak.clone(), Piece::Playlist)),
+            question: None,
+            status_seen: Status::Stopped,
+            wheel: 0.,
+            next_draw: None,
+            row_moves: false,
             title_offset: 0.,
             title_scrolling: false,
             drag: None,
@@ -378,22 +443,36 @@ impl Player {
             row_pointer: None,
             title_hold: None,
             reduce_motion: platform::reduce_motion(),
+            read_reduce_motion: platform::reduce_motion,
             epoch: Instant::now(),
             skip_shown: None,
             live_kbps: None,
             live_read: None,
         };
-        // Files from the command line play instead of the last track.
-        if resume && !(open.play && !open.files.is_empty()) {
+        // Files from the command line play instead of the last track; they
+        // come through the main loop's batch with those of the processes
+        // Explorer started beside this one.
+        if resume && !files_to_play {
             player.resume_last();
         }
-        player.open(open, cx);
+        player.fill_about(cx);
+        player.tell_damaged_files();
         player
     }
 
-    fn tick(&mut self, check_motion: bool, cx: &mut Context<Self>) {
+    pub(crate) fn tick(&mut self, check_motion: bool, cx: &mut Context<Self>) {
         self.take_engine_events(cx);
+        // Play, Pause and Stop are carried out on the engine's thread and
+        // report nothing: the redraw right after the press can read the old
+        // status, so the lit button is drawn again once it has changed.
+        let status = self.engine.status();
+        if status != self.status_seen {
+            self.status_seen = status;
+            self.main_view.update(cx, |_, cx| cx.notify());
+            self.left_view.update(cx, |_, cx| cx.notify());
+        }
         self.send_equalizer();
+        self.keep_plays(cx);
         // Playing a track moves the shuffle round on: saved with the list
         // (spec 3, BS32).
         if self.playlist.take_round_change() {
@@ -407,7 +486,7 @@ impl Player {
             cx.notify();
         }
         if check_motion {
-            let reduce = platform::reduce_motion();
+            let reduce = (self.read_reduce_motion)();
             if reduce != self.reduce_motion {
                 self.reduce_motion = reduce;
                 cx.notify();
@@ -440,6 +519,7 @@ impl Player {
         {
             self.notice = None;
             self.title_offset = 0.;
+            self.next_start_notice();
             cx.notify();
         }
         self.retry_pending_tags(cx);
@@ -464,13 +544,36 @@ impl Player {
         }
     }
 
+    /// Say which data files couldn't be used at start, one line after the
+    /// other (spec 3, Errors).
+    fn tell_damaged_files(&mut self) {
+        let files = [
+            (&self.settings_path, "the settings start at their defaults"),
+            (&self.playlist_path, "the playlist starts empty"),
+            (&self.eq_path, "the equalizer starts at its defaults"),
+        ];
+        self.start_notices = files
+            .into_iter()
+            .filter_map(|(path, instead)| {
+                crate::config::damaged(path).map(|kept| crate::format::damaged(path, kept, instead))
+            })
+            .collect();
+        self.next_start_notice();
+    }
+
+    fn next_start_notice(&mut self) {
+        if let Some(line) = self.start_notices.pop_front() {
+            self.show_notice(line);
+        }
+    }
+
     /// Hide to the tray (spec 2). Without a tray icon there would be no way
     /// back, so the player quits instead.
     pub(crate) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_tray {
             platform::hide_window(window, cx);
         } else {
-            cx.quit();
+            request_quit(cx);
         }
     }
 
@@ -515,9 +618,16 @@ impl Render for Player {
             .bg(hsla(BODY))
             .text_color(hsla(TEXT))
             .font_family(font)
-            .key_context(KEY_CONTEXT)
-            .track_focus(&self.focus_handle)
-            .children(self.drag.is_some().then(|| drag_tracker(cx.entity())))
+            .key_context(if self.question.is_some() {
+                ASKING_CONTEXT
+            } else {
+                KEY_CONTEXT
+            })
+            // A press elsewhere leaves the keys with an open question.
+            .when(self.question.is_none(), |root| {
+                root.track_focus(&self.focus_handle)
+            })
+            .child(drag_tracker(cx.entity()))
             .on_action(cx.listener(|this, _: &ToggleAlwaysOnTop, window, cx| {
                 this.toggle_always_on_top(window, cx)
             }))
@@ -639,6 +749,10 @@ impl Render for Player {
 /// listener on an element hears the pointer only over that element: the
 /// playlist's edge, dragged down, lost the pointer as soon as it passed the
 /// window's bottom, so the playlist never grew (BS35).
+///
+/// It is drawn all the time, not only during a drag: a touchpad tap presses
+/// and releases before the next frame, and a listener added by that frame
+/// never hears the release.
 fn drag_tracker(player: Entity<Player>) -> impl IntoElement {
     canvas(
         |_, _, _| {},

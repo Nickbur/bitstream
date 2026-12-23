@@ -867,6 +867,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "auto-launch",
+ "bitstream-do",
  "cargo-packager-updater",
  "cpal",
  "directories",
@@ -882,6 +883,7 @@ dependencies = [
  "log",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
+ "outside",
  "raw-window-handle",
  "reqwest",
  "rfd",
@@ -899,6 +901,16 @@ dependencies = [
  "windows-core 0.62.2",
  "windows-sys 0.61.2",
  "winreg",
+ "winresource",
+]
+
+[[package]]
+name = "bitstream-do"
+version = "1.0.0"
+dependencies = [
+ "outside",
+ "serde",
+ "serde_json",
  "winresource",
 ]
 
@@ -6202,6 +6214,16 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
  "objc2-ui-kit",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "outside"
+version = "1.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
 ]
 

@@ -5,12 +5,12 @@
 //! at its left when the track has one; its background lets the desktop show
 //! faintly through (BS32). It takes no focus; a click on it opens the player.
 
+use super::picture::Picture;
 use super::theme::{MUTED, PANEL, TEXT, hsla, tabular_numbers};
 use crate::inbox::{self, Request};
 use crate::media::TrackMeta;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
-use std::sync::Arc;
 use std::time::Duration;
 
 /// How long the card stays (spec 2: 3-4 seconds).
@@ -89,42 +89,10 @@ pub fn size(text: &CardText, cover: bool) -> (f32, f32) {
     }
 }
 
-/// A cover's picture format, told by its first bytes; none for one the card
-/// can't show (spec 2, BS32: no picture and no gap then).
-pub fn picture_format(bytes: &[u8]) -> Option<ImageFormat> {
-    match bytes {
-        [0xFF, 0xD8, 0xFF, ..] => Some(ImageFormat::Jpeg),
-        [0x89, b'P', b'N', b'G', ..] => Some(ImageFormat::Png),
-        [b'G', b'I', b'F', b'8', ..] => Some(ImageFormat::Gif),
-        [
-            b'R',
-            b'I',
-            b'F',
-            b'F',
-            _,
-            _,
-            _,
-            _,
-            b'W',
-            b'E',
-            b'B',
-            b'P',
-            ..,
-        ] => Some(ImageFormat::Webp),
-        [b'B', b'M', ..] => Some(ImageFormat::Bmp),
-        _ => None,
-    }
-}
-
-/// The cover the card draws from a picture's bytes.
-pub fn cover_image(bytes: Vec<u8>) -> Option<Arc<Image>> {
-    picture_format(&bytes).map(|format| Arc::new(Image::from_bytes(format, bytes)))
-}
-
 /// The card's window content.
 pub struct Card {
     pub text: CardText,
-    pub cover: Option<Arc<Image>>,
+    pub cover: Option<Picture>,
     pub scale: f32,
 }
 
@@ -212,9 +180,8 @@ impl Render for Card {
 
 #[cfg(test)]
 mod tests {
-    use super::{CardText, card_text, height, picture_format, size};
+    use super::{CardText, card_text, height, size};
     use crate::media::TrackMeta;
-    use gpui_kit::ImageFormat;
 
     fn tagged() -> TrackMeta {
         TrackMeta {
@@ -284,22 +251,5 @@ mod tests {
         let bare = card_text(Some(9), 13, &TrackMeta::default(), None, "Track 07");
         assert_eq!(height(&bare), 60.);
         assert_eq!(size(&bare, true), (374., 84.), "the cover sets the height");
-    }
-
-    #[test]
-    fn a_cover_is_told_by_its_first_bytes() {
-        assert_eq!(
-            picture_format(&[0xFF, 0xD8, 0xFF, 0xE0, 0]),
-            Some(ImageFormat::Jpeg)
-        );
-        assert_eq!(picture_format(b"\x89PNG\r\n\x1a\n"), Some(ImageFormat::Png));
-        assert_eq!(picture_format(b"GIF89a"), Some(ImageFormat::Gif));
-        assert_eq!(
-            picture_format(b"RIFF\0\0\0\0WEBPVP8 "),
-            Some(ImageFormat::Webp)
-        );
-        assert_eq!(picture_format(b"BM6"), Some(ImageFormat::Bmp));
-        assert_eq!(picture_format(b"not a picture"), None);
-        assert_eq!(picture_format(&[]), None);
     }
 }

@@ -62,7 +62,7 @@ pub(crate) use decoder::format_names;
 #[cfg(test)]
 pub(crate) use source::{Source, codec_names};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -79,6 +79,18 @@ const IDLE: Duration = Duration::from_millis(10);
 /// How long the last frames take to leave the device once the ring buffer
 /// is empty: the limiter's look-ahead and the device's own buffer.
 const PLAY_OUT: Duration = Duration::from_millis(40);
+/// The system mixer's stream is let go once nothing has played for this
+/// long. An open output stream counts as audio in use, which keeps macOS
+/// and Windows from sleeping while the player only waits in the tray. The
+/// tests wait for it, so for them it is shorter.
+const RELEASE_AFTER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+/// How often an output that couldn't be opened is tried again while a
+/// track plays; with no output the decoder has nothing to look at sooner.
+const RETRY_OUTPUT: Duration = Duration::from_secs(1);
+/// The longest the decoder fills the buffer before it looks at the commands
+/// again: a station read as fast as it arrives would otherwise keep Pause
+/// and a change of device waiting.
+const FILL_SLICE: Duration = Duration::from_millis(20);
 
 /// The ring buffer's size for a device at `rate` with `channels`.
 fn ring_capacity(rate: u32, channels: usize) -> usize {
@@ -130,6 +142,9 @@ pub enum Event {
     StreamTitle(String),
     /// The station's connection dropped; the engine is getting it back.
     Reconnecting,
+    /// A track should play, but no output device opens. The engine tries
+    /// again every second and plays as soon as one does.
+    NoOutput,
 }
 
 /// The part of a file to play: from `start` seconds to `end`, or to the end
@@ -229,14 +244,25 @@ pub(crate) struct Shared {
     timeline: Mutex<Timeline>,
     /// The decoder asks the callback to drop everything buffered.
     flush: AtomicBool,
+    /// The decoder asks the callback to fade out before a flush, so sound
+    /// cut off mid-wave doesn't click.
+    ducking: AtomicBool,
+    /// The callback's last frame was not silent.
+    audible: AtomicBool,
     /// The device's sample rate, once the output is open.
     output_rate: AtomicU32,
+    /// An output stream is open now: the tests watch it come and go.
+    #[cfg(test)]
+    holding: AtomicBool,
     /// The stream reported that its device went away, or that the system
     /// default it follows changed: the decoder opens the output again.
     device_lost: AtomicBool,
     /// Set by the window with a command that replaces what plays: a station
     /// the decoder waits on lets go.
     cancel: Arc<AtomicBool>,
+    /// Commands that replace what plays, sent and not yet begun: while one
+    /// waits, what the decoder opens for an earlier one stays cancellable.
+    replacing: AtomicUsize,
     tap: Tap,
     /// Something reads the tap: the window's visualization or the tray
     /// icon. With nobody reading, the callback leaves it alone (BS47).
@@ -264,9 +290,14 @@ impl Shared {
                 marks: VecDeque::new(),
             }),
             flush: AtomicBool::new(false),
+            ducking: AtomicBool::new(false),
+            audible: AtomicBool::new(false),
             output_rate: AtomicU32::new(0),
+            #[cfg(test)]
+            holding: AtomicBool::new(false),
             device_lost: AtomicBool::new(false),
             cancel: Arc::new(AtomicBool::new(false)),
+            replacing: AtomicUsize::new(0),
             tap: Tap::new(TAP_SIZE),
             tap_wanted: AtomicBool::new(true),
             seek_requested: AtomicU64::new(0),
@@ -289,6 +320,19 @@ impl Shared {
 
     fn balance(&self) -> f32 {
         f32::from_bits(self.balance.load(Ordering::Relaxed))
+    }
+
+    /// A replacing command begins: what it opens can be cut short only by a
+    /// newer one. The window counts a command up before it raises the flag,
+    /// so a newer one that comes while the flag is lowered raises it again.
+    fn begin_replacing(&self) {
+        let _ = self
+            .replacing
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+        self.cancel.store(false, Ordering::Release);
+        if self.replacing.load(Ordering::Acquire) > 0 {
+            self.cancel.store(true, Ordering::Release);
+        }
     }
 
     fn timeline(&self) -> std::sync::MutexGuard<'_, Timeline> {
@@ -362,6 +406,7 @@ impl Engine {
     /// A command that replaces what plays: a station the decoder is waiting
     /// on stops waiting, so the command doesn't sit behind it.
     fn replace(&self, command: Command) {
+        self.shared.replacing.fetch_add(1, Ordering::AcqRel);
         self.shared.cancel.store(true, Ordering::Release);
         self.send(command);
     }
@@ -472,9 +517,16 @@ impl Engine {
         self.shared.live.kbps_at(self.shared.position())
     }
 
-    /// The device's sample rate; 0 until the output is open.
+    /// The device's sample rate; 0 until an output has been open. It stays
+    /// when the output is let go while nothing plays.
     pub fn output_rate(&self) -> u32 {
         self.shared.output_rate.load(Ordering::Relaxed)
+    }
+
+    /// Whether an output stream is open now.
+    #[cfg(test)]
+    pub(crate) fn holds_output(&self) -> bool {
+        self.shared.holding.load(Ordering::Acquire)
     }
 
     /// Say whether anything reads [`Engine::latest_samples`]: with nothing
@@ -486,6 +538,14 @@ impl Engine {
     /// The latest samples played, mono, oldest first.
     pub fn latest_samples(&self, out: &mut [f32]) {
         self.shared.tap.latest(out);
+    }
+
+    /// Fill the tap with `sample`, as sound that was heard last leaves it.
+    #[cfg(test)]
+    pub fn fill_tap(&self, sample: f32) {
+        for _ in 0..TAP_SIZE {
+            self.shared.tap.push(sample);
+        }
     }
 
     /// Everything that happened since the last look.
@@ -507,10 +567,17 @@ enum Output {
 struct DecoderThread {
     shared: Arc<Shared>,
     events: Sender<Event>,
-    /// The device chosen in Settings; none follows the system default.
+    /// The device chosen in Settings; none follows the system default. A
+    /// chosen device that went away is forgotten until Settings names it
+    /// again: it isn't taken back when it returns (spec 9).
     device: Option<String>,
-    /// The open stream; none while no device could be opened.
+    /// The open stream; none while nothing plays, and while no device could
+    /// be opened.
     output: Option<Output>,
+    /// Since when nothing has played through the open stream.
+    quiet_since: Option<Instant>,
+    /// When opening the output last failed while a track should play.
+    output_failed: Option<Instant>,
     /// Settings, Playback: WASAPI exclusive mode.
     #[cfg(windows)]
     exclusive: bool,
@@ -562,6 +629,8 @@ impl DecoderThread {
             events,
             device,
             output: None,
+            quiet_since: None,
+            output_failed: None,
             #[cfg(windows)]
             exclusive: false,
             #[cfg(windows)]
@@ -580,10 +649,14 @@ impl DecoderThread {
             waiting: false,
             heard: None,
         };
-        decoder.open_output();
+        // The output opens when something plays (`keep_output`).
         loop {
             let busy = decoder.wants_to_decode() && !decoder.waiting;
-            let wait = if busy { Duration::ZERO } else { IDLE };
+            let wait = match (busy, decoder.output.is_some()) {
+                (true, _) => Duration::ZERO,
+                (false, true) => IDLE,
+                (false, false) => RETRY_OUTPUT,
+            };
             match commands.recv_timeout(wait) {
                 Ok(command) => decoder.handle(command),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -600,6 +673,12 @@ impl DecoderThread {
             }
             #[cfg(windows)]
             decoder.keep_exclusive();
+            decoder.keep_output();
+            #[cfg(test)]
+            decoder
+                .shared
+                .holding
+                .store(decoder.output.is_some(), Ordering::Release);
             decoder.reach_marks();
             decoder.fill();
             #[cfg(windows)]
@@ -622,6 +701,9 @@ impl DecoderThread {
             log::error!("cannot open the audio output: no output device");
             return;
         };
+        if follows_default {
+            self.device = None;
+        }
         let (rate, channels) = output::format(&device).unwrap_or((48_000, 2));
         let capacity = ring_capacity(rate, channels);
         let (producer, consumer) = RingBuffer::new(capacity);
@@ -786,29 +868,80 @@ impl DecoderThread {
     }
 
     /// Move to the device the settings name, or to the new default, and go
-    /// on from where the old one was: what it had buffered is decoded again.
-    /// A decoder that had reached the end has let its track go by then, and
-    /// the old stream takes the rest of it along, so the track heard opens
-    /// again for it; otherwise the end came at once and the tail was lost.
+    /// on from where the old one was: what it had buffered is decoded again,
+    /// a track the decoder had already finished included (`restart_at`).
     fn switch_output(&mut self) {
         let position = self.shared.position();
         self.open_output();
-        if self.at_end
-            && self.chain.current().is_none()
-            && let Some(heard) = self.heard.clone()
-            && let Err(error) = self.chain.load(heard)
-        {
-            log::warn!("cannot reopen the track heard on the new device: {error:?}");
-        }
-        if self.chain.current().is_some() {
+        if self.output.is_some() && (self.chain.current().is_some() || self.ended()) {
             self.restart_at(position);
+        }
+    }
+
+    /// The decoder reached the end and let its track go while the speakers
+    /// still have it to play.
+    fn ended(&self) -> bool {
+        self.at_end && self.chain.current().is_none() && self.heard.is_some()
+    }
+
+    /// Hold the output only while it is wanted: opened when a track plays,
+    /// tried again every second while it can't be, let go a while after the
+    /// sound stopped. Exclusive mode keeps the device while paused (spec 9);
+    /// at Stop it hands over to the mixer (`keep_exclusive`).
+    fn keep_output(&mut self) {
+        if self.shared.status() == Status::Playing {
+            self.quiet_since = None;
+            if self.output.is_none()
+                && self
+                    .output_failed
+                    .is_none_or(|failed| failed.elapsed() >= RETRY_OUTPUT)
+            {
+                self.wake_output();
+            }
+            return;
+        }
+        // The next Play tries at once, and says so again if it fails.
+        self.output_failed = None;
+        #[cfg(windows)]
+        if self.exclusive_format().is_some() {
+            return;
+        }
+        if self.output.is_none() {
+            self.quiet_since = None;
+            return;
+        }
+        let quiet = *self.quiet_since.get_or_insert_with(Instant::now);
+        if quiet.elapsed() >= RELEASE_AFTER {
+            self.quiet_since = None;
+            self.output = None;
+            log::info!("nothing plays: the audio output is let go");
+        }
+    }
+
+    /// Open the output for a track that plays, from where the track stands.
+    /// With no device the window hears of it once, and the next try comes
+    /// a second later.
+    fn wake_output(&mut self) {
+        if self.output.is_some() {
+            return;
+        }
+        let first_failure = self.output_failed.is_none();
+        self.switch_output();
+        if self.output.is_some() {
+            self.output_failed = None;
+        } else {
+            self.output_failed = Some(Instant::now());
+            if first_failure {
+                self.send(Event::NoOutput);
+            }
         }
     }
 
     /// Whether there is sound to hand to the callback: decoded samples
     /// waiting, or more to decode.
     fn wants_to_decode(&self) -> bool {
-        self.shared.status() != Status::Stopped
+        self.output.is_some()
+            && self.shared.status() != Status::Stopped
             && self.producer.slots() > 0
             && (!self.staged.is_empty() || (!self.at_end && self.chain.current().is_some()))
     }
@@ -827,6 +960,7 @@ impl DecoderThread {
                 if let Some(info) = self.load(track) {
                     if play {
                         self.shared.set_status(Status::Playing);
+                        self.wake_output();
                     }
                     #[cfg(windows)]
                     {
@@ -861,8 +995,11 @@ impl DecoderThread {
                 self.refused = None;
                 self.reconsider = true;
             }
-            Command::Play if self.chain.current().is_some() => {
+            // A track the decoder has finished may still have its last
+            // moments to play.
+            Command::Play if self.chain.current().is_some() || self.ended() => {
                 self.shared.set_status(Status::Playing);
+                self.wake_output();
                 #[cfg(windows)]
                 {
                     self.reconsider = true;
@@ -882,7 +1019,7 @@ impl DecoderThread {
                 }
             }
             Command::Stop => {
-                self.shared.cancel.store(false, Ordering::Release);
+                self.shared.begin_replacing();
                 self.shared.set_status(Status::Stopped);
                 // Let the fade finish before the buffered sound is dropped.
                 std::thread::sleep(Duration::from_secs_f32(mix::FADE_SECONDS * 2.));
@@ -931,7 +1068,7 @@ impl DecoderThread {
     /// failure is reported here; the caller reports the success once the
     /// track stands where it should.
     fn load(&mut self, track: Track) -> Option<StreamInfo> {
-        self.shared.cancel.store(false, Ordering::Release);
+        self.shared.begin_replacing();
         self.shared.set_status(Status::Stopped);
         self.reset();
         self.shared.tap.clear();
@@ -958,9 +1095,13 @@ impl DecoderThread {
 
     /// Drop what is buffered and go on from `secs` of the track heard. A
     /// hand-over decoded but not heard yet is undone first: the speakers
-    /// still play the track before it.
+    /// still play the track before it. So is the end of the last track: the
+    /// decoder lets a track go up to a buffer's length before it is heard
+    /// out, and a seek in those last moments needs it back. A track that
+    /// can't be opened again (its file went away) fails and stops.
     fn restart_at(&mut self, secs: f64) {
         let position = self.shared.position();
+        let ended = self.ended();
         self.reset();
         let pending = self
             .shared
@@ -968,10 +1109,18 @@ impl DecoderThread {
             .marks
             .front()
             .map(|mark| mark.track.clone());
-        if let (Some(next), Some(heard)) = (pending, self.heard.clone()) {
-            match self.chain.load(heard) {
-                Ok(_) => self.chain.set_upcoming(Some(next)),
-                Err(error) => log::warn!("cannot go back to the track heard: {error:?}"),
+        if (pending.is_some() || ended)
+            && let Some(heard) = self.heard.clone()
+        {
+            match self.chain.load(heard.clone()) {
+                Ok(_) => self.chain.set_upcoming(pending),
+                Err(error) => {
+                    log::warn!("cannot go back to the track heard: {error:?}");
+                    self.heard = None;
+                    self.shared.set_status(Status::Stopped);
+                    self.send(Event::Failed(heard.input, error));
+                    return;
+                }
             }
         }
         // A station can't seek: it goes on from where it is.
@@ -982,12 +1131,24 @@ impl DecoderThread {
     /// Ask the callback to drop everything in the ring buffer, and wait until
     /// it has, so no old sound plays after a seek.
     fn flush(&mut self) {
-        self.shared.flush.store(true, Ordering::Release);
+        // Without an output nothing plays, and the next one comes with a
+        // ring buffer of its own.
+        if self.output.is_none() {
+            return;
+        }
+        // What still sounds fades out first: a seek or another track chosen
+        // while playing would otherwise cut the wave and click (spec 9).
+        self.shared.ducking.store(true, Ordering::Release);
         let deadline = Instant::now() + FLUSH_WAIT;
+        while self.shared.audible.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.shared.flush.store(true, Ordering::Release);
         while self.shared.flush.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
         self.shared.flush.store(false, Ordering::Release);
+        self.shared.ducking.store(false, Ordering::Release);
     }
 
     /// Hand-overs the speakers have reached: the window hears of each.
@@ -1009,11 +1170,13 @@ impl DecoderThread {
         }
     }
 
-    /// Decode until the ring buffer is full or the sound ends.
+    /// Decode until the ring buffer is full, the sound ends or the slice of
+    /// time for one pass is used up.
     fn fill(&mut self) {
         self.waiting = false;
         let channels = self.chain.channels().max(1) as u64;
-        while self.wants_to_decode() {
+        let until = Instant::now() + FILL_SLICE;
+        while self.wants_to_decode() && Instant::now() < until {
             if !self.staged.is_empty() {
                 let room = self.producer.slots().min(self.staged.len());
                 for sample in self.staged.drain(..room) {

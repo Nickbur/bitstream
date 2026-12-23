@@ -41,6 +41,24 @@ pub fn duration(secs: f64) -> String {
     }
 }
 
+/// A moment as a date and time in UTC: "2026-12-21T19:40Z".
+pub fn utc(unix_secs: u64) -> String {
+    let (days, secs) = (unix_secs / 86_400, unix_secs % 86_400);
+    // Days to a date in the Gregorian calendar, counted in eras of 400 years
+    // from 1 March 0000, so the leap day ends its year (Howard Hinnant's
+    // `civil_from_days`).
+    let days = days + 719_468;
+    let (era, day) = (days / 146_097, days % 146_097);
+    let year = (day - day / 1_460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let day = day - (153 * month + 2) / 5 + 1;
+    let month = if month < 10 { month + 3 } else { month - 9 };
+    let year = era * 400 + year + u64::from(month <= 2);
+    let (hour, minute) = (secs / 3600, secs / 60 % 60);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}Z")
+}
+
 /// What a track is called: "Artist - Title" from its tags, the title alone,
 /// or `fallback` (the file name without its extension, a stream's address)
 /// when it has no title tag.
@@ -248,6 +266,17 @@ pub fn save_failed(path: &Path, kind: Option<ErrorKind>, other: &str) -> String 
     )
 }
 
+/// A data file that couldn't be used at start: where its content is now, and
+/// what the player does without it (spec 3, Errors).
+pub fn damaged(path: &Path, kept_aside: bool, instead: &str) -> String {
+    let name = last_part(path);
+    if kept_aside {
+        format!("{name} couldn't be read: it is kept as {name}.damaged and {instead}")
+    } else {
+        format!("{name} couldn't be read or moved: it is left as it is and {instead}")
+    }
+}
+
 /// An equalizer value in dB, signed: "+4.5 dB", "0.0 dB", "-12.0 dB".
 pub fn decibels(db: f32) -> String {
     if db > 0. {
@@ -395,6 +424,15 @@ impl Format {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_moment_is_a_date_and_time_in_utc() {
+        assert_eq!(utc(0), "1970-01-01T00:00Z");
+        assert_eq!(utc(951_782_399), "2000-02-28T23:59Z");
+        assert_eq!(utc(951_782_400), "2000-02-29T00:00Z");
+        assert_eq!(utc(1_735_689_599), "2024-12-31T23:59Z");
+        assert_eq!(utc(1_735_689_600), "2025-01-01T00:00Z");
+    }
+
     fn meta() -> TrackMeta {
         TrackMeta {
             artist: Some("Okean Elzy".into()),
@@ -407,6 +445,7 @@ mod tests {
             bit_depth: None,
             channels: Some(2),
             format: Some(Format::Mp3),
+            about: None,
         }
     }
 

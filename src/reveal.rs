@@ -95,19 +95,40 @@ pub fn show(folders: &[Reveal]) {
     }
 }
 
-/// Open the folders in Finder with the files selected. Not verified on a
-/// Mac from here.
+/// Open the folders in Finder with the files selected. `open -R` selects
+/// only the last file it is given, so Finder is asked through NSWorkspace,
+/// all the files of a folder at once.
 #[cfg(target_os = "macos")]
 pub fn show(folders: &[Reveal]) {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::{NSString, NSURL};
+
     for reveal in folders {
-        let mut command = std::process::Command::new("open");
         if reveal.files.is_empty() {
-            command.arg(&reveal.folder);
-        } else {
-            command.arg("-R").args(&reveal.files);
+            if let Err(e) = std::process::Command::new("open")
+                .arg(&reveal.folder)
+                .spawn()
+            {
+                log::warn!("Finder can't show {}: {e}", reveal.folder.display());
+            }
+            continue;
         }
-        if let Err(e) = command.spawn() {
-            log::warn!("Finder can't show {}: {e}", reveal.folder.display());
+        let urls: Vec<_> = reveal
+            .files
+            .iter()
+            .map(|file| NSURL::fileURLWithPath(&NSString::from_str(&file.to_string_lossy())))
+            .collect();
+        // SAFETY: an array of our own holding the URLs above, which outlive
+        // it, handed to the shared workspace; on the main thread.
+        unsafe {
+            let list: *mut AnyObject =
+                msg_send![class!(NSMutableArray), arrayWithCapacity: urls.len()];
+            for url in &urls {
+                let _: () = msg_send![list, addObject: &**url];
+            }
+            let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+            let _: () = msg_send![workspace, activateFileViewerSelectingURLs: list];
         }
     }
 }

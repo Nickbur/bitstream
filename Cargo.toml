@@ -1,6 +1,19 @@
+# The player, and the two crates that let programs from outside control it
+# (spec 8.1): `outside` is the same in every app of mine that has it and knows
+# nothing about music, `commands` is what Bitstream can be told, with the
+# console program `bitstream-do`.
+[workspace]
+members = ["crates/outside", "crates/commands"]
+default-members = [".", "crates/outside", "crates/commands"]
+
+# One version for the player and its two crates, so `bitstream-do` and its MCP
+# server name the player's version. A release sets it here.
+[workspace.package]
+version = "1.0.0"
+
 [package]
 name = "bitstream"
-version = "1.0.0"
+version.workspace = true
 edition = "2024"
 description = "An audio player for Windows and macOS: one compact window with a spectrum visualizer, a 10-band equalizer and a playlist."
 authors = ["burakov"]
@@ -23,7 +36,7 @@ copyright = "Copyright (c) 2026 Mykola Burakov"
 category = "Music"
 out-dir = "target/packages"
 icons = ["assets/icon.png", "assets/icon.ico", "assets/icon.icns"]
-binaries = [{ path = "bitstream", main = true }]
+binaries = [{ path = "bitstream", main = true }, { path = "bitstream-do" }]
 # What ships beside the binary (spec 10, 14): the notices of the crates
 # (`npm run license-check` regenerates THIRD-PARTY-NOTICES) and of the native
 # libraries (`node scripts/native-notices.mjs`), the MIDI sound bank, and on
@@ -97,6 +110,10 @@ panic = "abort"
 anyhow = "1.0.104"
 auto-launch = "0.6.0"
 cargo-packager-updater = "0.2.3"
+# What the player can be told from outside, and the channel the words come
+# through (spec 8.1).
+commands = { package = "bitstream-do", version = "1.0.0", path = "crates/commands" }
+outside = { version = "1.0.0", path = "crates/outside" }
 # Audio output: WASAPI on Windows, Core Audio on macOS.
 cpal = "0.18.2"
 directories = "6.0.0"
@@ -157,7 +174,7 @@ winresource = "0.1"
 # letter comes from (a hotkey set in another layout), telling Explorer its
 # menu changed; the installer's registry key and the Explorer menu.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 # WASAPI exclusive mode (spec 9), which cpal doesn't offer: the same
 # `windows` crates cpal is built on, so nothing new enters the tree.
 # `windows-core` carries the macro that implements the default-device

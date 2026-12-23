@@ -9,7 +9,8 @@ the source, run one `cargo` command. The General MIDI SoundFont is part of the
 repository. The result is an executable, `bitstream.exe` on Windows and
 `bitstream` on macOS, with the libraries beside it, that opens the player
 window and puts its icon in the system tray on Windows and the menu bar on
-macOS.
+macOS, and a small console program beside it, `bitstream-do`, that controls
+the running player.
 
 Nothing needs configuring. The player keeps its data per user: `settings.json`
 and, in release builds, the log `bitstream.log` (`%APPDATA%\burakov\Bitstream\data`
@@ -31,6 +32,12 @@ stutters.
 ---
 
 ## Get the source (both platforms)
+
+The repository is a Cargo workspace of three packages: the player (`src/`),
+`crates/outside`, the channel through which other programs reach a running
+app, which knows nothing about music, and `crates/commands`, what Bitstream
+can be told, with `bitstream-do`. Every `cargo` command below works on all
+three.
 
 Clone the repository:
 
@@ -233,13 +240,14 @@ changes, with `native/` filled the Windows way.
 5. `cargo deny check licenses bans sources`, the dependency policy in `deny.toml`
 6. `vitest run`, the tests of the build scripts, 80% of their lines,
     branches and functions in all and in every file
-7. `cargo llvm-cov clean --workspace`, then `cargo llvm-cov --release
-    --no-report`: every Rust test, measured
-8. `cargo llvm-cov report ... --output-path target/llvm-cov-summary.json` and
+7. `cargo llvm-cov clean --workspace`, then `cargo llvm-cov --workspace
+    --release --no-report`: every Rust test, measured
+8. `cargo llvm-cov report --workspace ... --output-path target/llvm-cov-summary.json` and
     `node scripts/coverage-check.mjs target/llvm-cov-summary.json`: the
     coverage gate of spec 14, 80% of the lines and regions of all the code
     and 90% in each logic group (the decoding pipeline, the playlist and CUE,
-    the equalizer, the spectrum bands; `GROUPS` in the script)
+    the equalizer, the spectrum bands, the commands from outside; `GROUPS` in
+    the script)
 9. `cargo build --release`
 
 Steps 5, 7 and 8 and `license-check` need cargo tools, installed once:
@@ -535,10 +543,16 @@ is, then every licence text). About, Third-party licences opens both.
     (`Bitstream.FLAC`) in Open with, and a Default apps page (`Software\Clients\Media\Bitstream\Capabilities`,
     named in `RegisteredApplications`) that Make default player opens. It never
     takes a type's default: only the user picks that. The same run moves an
-    Explorer menu the user turned on to the copy just installed. The
-    uninstaller removes the files, the file types, the Explorer menu and the
-    launch-at-login entry; an old version uninstalled by an update keeps the
-    file types, the menu and the login entry. The DLLs the stage picked include
+    Explorer menu the user turned on to the copy just installed. Then
+    `bitstream --register-skill` puts the guide for AI agents (spec 8.1) into
+    `~/.agents/skills/bitstream` and, if `~/.claude` exists,
+    `~/.claude/skills/bitstream`, unless the user switched it off in Settings.
+    Before it replaces or deletes files, the installer ends a running
+    `bitstream-do.exe` (an AI chat keeps `bitstream-do mcp` open).
+    The uninstaller removes the files, the file types, the Explorer menu, the
+    guide (`--remove-skill`) and the launch-at-login entry; an old version
+    uninstalled by an update keeps the file types, the menu, the guide and the
+    login entry. The DLLs the stage picked include
     Microsoft's C++ runtime (`msvcp140.dll`, `vcruntime140.dll`,
     `vcruntime140_1.dll`, owner's choice E4-G3), from Visual Studio's
     redistributable folder, so Bitstream starts on a Windows that has none. A
@@ -549,7 +563,8 @@ is, then every licence text). About, Third-party licences opens both.
     the build machine's folders from the binary's search path and writes
     `target/package/macos-packager.json`: `Cargo.toml`'s settings with those
     dylibs as `frameworks`, which cargo-packager copies into
-    `Contents/Frameworks` and signs. The sound bank and the notices go to
+    `Contents/Frameworks` and signs. `bitstream-do` goes into `Contents/MacOS`
+    beside the player and is signed with it. The sound bank and the notices go to
     `Contents/Resources`, the document types of `file-associations` into
     `Info.plist`. Packaging for macOS needs the certificate,
     `APPLE_CERTIFICATE` and `APPLE_CERTIFICATE_PASSWORD`, plus an App Store
@@ -564,7 +579,8 @@ is, then every licence text). About, Third-party licences opens both.
 
 Releases are built by GitHub Actions, not on a developer machine:
 
-1. Set the version in `Cargo.toml` (and `package.json`), commit, and push a tag
+1. Set the version in `Cargo.toml` (`[workspace.package]`, shared by the player and its two crates) and
+    `package.json`, commit, and push a tag
     `vX.Y.Z` with the same number.
 2. `release.yml` builds the Windows installer and a portable ZIP, a signed and
     notarized disk image for Apple Silicon and one for Intel, and update
@@ -572,7 +588,10 @@ Releases are built by GitHub Actions, not on a developer machine:
     `latest.json` for the in-app updater and `SHA256SUMS.txt`. Everything goes
     into a draft GitHub release.
 3. Publishing the draft runs `packages.yml`, which puts the version into the
-    Scoop bucket, the Homebrew tap and winget.
+    Scoop bucket, the Homebrew tap and winget. Scoop and Homebrew put
+    `bitstream-do` on the PATH and run `--remove-skill` before an uninstall
+    (Scoop first quits the player and ends a running `bitstream-do`); the
+    cask says `auto_updates`, since the app updates itself.
 
 Windows signing goes through [SignPath](https://signpath.org) (free for open
 source): every signing request waits for an approval in SignPath. Without its

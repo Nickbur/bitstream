@@ -10,8 +10,7 @@ use super::fingerprint::Fingerprint;
 use super::{http, musicbrainz};
 use serde::Deserialize;
 use std::fmt;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const ENDPOINT: &str = "https://api.acoustid.org/v2/lookup";
 /// The client key AcoustID registered for Bitstream. A client key isn't a
@@ -20,6 +19,8 @@ const ENDPOINT: &str = "https://api.acoustid.org/v2/lookup";
 pub const CLIENT_KEY: &str = "pDmfvKoM3F";
 /// The least time between two requests: three a second is the limit.
 pub const GAP: Duration = Duration::from_millis(340);
+/// One pace for every window and outside command of the program.
+static PACE: musicbrainz::Throttle = musicbrainz::Throttle::new(GAP);
 /// A match below this is not worth a look.
 pub const MIN_SCORE: f64 = 0.5;
 /// A match at or above this, with a length within two seconds, is sure.
@@ -38,6 +39,8 @@ pub enum Error {
     InvalidKey,
     /// The answer isn't what AcoustID sends.
     Unreadable(String),
+    /// The lookup was called off before the request.
+    Cancelled,
 }
 
 impl fmt::Display for Error {
@@ -46,6 +49,7 @@ impl fmt::Display for Error {
             Error::Busy(_) => f.write_str("Couldn't reach AcoustID: it is busy"),
             Error::Offline(why) => write!(f, "Couldn't reach AcoustID: {why}"),
             Error::InvalidKey => f.write_str("AcoustID doesn't accept Bitstream's client key"),
+            Error::Cancelled => f.write_str("The search was stopped"),
             Error::Unreadable(why) => {
                 write!(f, "AcoustID sent an answer Bitstream can't read: {why}")
             }
@@ -54,6 +58,15 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+impl From<http::Trouble> for Error {
+    fn from(trouble: http::Trouble) -> Error {
+        match trouble {
+            http::Trouble::Broken(why) => Error::Offline(why),
+            too_long @ http::Trouble::TooLong(_) => Error::Unreadable(too_long.to_string()),
+        }
+    }
+}
 
 /// Asks AcoustID: the network, or a stand-in in a test.
 pub trait Client: Send + Sync {
@@ -174,31 +187,31 @@ pub fn recognise_patiently(
 /// long fingerprint fits.
 pub struct Http {
     client: reqwest::blocking::Client,
-    last: Mutex<Option<Instant>>,
+    endpoint: String,
 }
 
 impl Http {
     pub fn new() -> Result<Http, Error> {
+        Http::at(ENDPOINT)
+    }
+
+    fn at(endpoint: &str) -> Result<Http, Error> {
         let client =
             http::client(Duration::from_secs(20)).map_err(|e| Error::Offline(e.to_string()))?;
         Ok(Http {
             client,
-            last: Mutex::new(None),
+            endpoint: endpoint.to_string(),
         })
     }
 }
 
 impl Client for Http {
     fn lookup(&self, fingerprint: &Fingerprint) -> Result<String, Error> {
-        {
-            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-            std::thread::sleep(musicbrainz::wait_before_request(*last, Instant::now(), GAP));
-            *last = Some(Instant::now());
-        }
+        PACE.wait();
         let seconds = fingerprint.seconds.to_string();
         let response = self
             .client
-            .post(ENDPOINT)
+            .post(&self.endpoint)
             .form(&[
                 ("client", CLIENT_KEY),
                 ("meta", "recordingids"),
@@ -215,9 +228,7 @@ impl Client for Http {
         }
         // AcoustID sends its errors as JSON with a 4xx status: the body says
         // which, so it is read whatever the status.
-        let body = response
-            .text()
-            .map_err(|e| Error::Offline(http::describe(&e)))?;
+        let body = http::text(response, http::MOST_TEXT)?;
         if !status.is_success() && !body.trim_start().starts_with('{') {
             return Err(Error::Offline(format!("it answered {status}")));
         }
@@ -229,7 +240,9 @@ impl Client for Http {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
 
     const ANSWER: &str = r#"{
         "status": "ok",
@@ -296,6 +309,20 @@ mod tests {
             Err(Error::Unreadable("error 3: words".to_string()))
         );
         assert!(matches!(parse("not json"), Err(Error::Unreadable(_))));
+    }
+
+    #[test]
+    fn two_clients_share_one_pace() {
+        let answer =
+            || b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec();
+        let (address, served) = http::serve(vec![answer(), answer()]);
+        let [first, second] = [(); 2].map(|()| Http::at(&address).unwrap());
+        first.lookup(&print()).unwrap();
+        let sent = Instant::now();
+        second.lookup(&print()).unwrap();
+        // The first went out a moment before its answer came.
+        assert!(sent.elapsed() > GAP - Duration::from_millis(100));
+        served.join().unwrap();
     }
 
     #[test]

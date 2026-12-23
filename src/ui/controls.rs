@@ -4,6 +4,7 @@
 
 use super::layout::{self, Rect};
 use super::theme::{ACCENT, BODY, HOVER, INPUT, LINE, MUTED, TEXT, hsla};
+use super::widgets::tip;
 use super::{Drag, Player};
 use crate::audio::Status;
 use crate::playlist::Repeat;
@@ -29,14 +30,28 @@ fn row(x: f32) -> Rect {
     (x, layout::BUTTONS_Y, layout::BUTTON.0, layout::BUTTON.1)
 }
 
-/// The transport buttons, left to right (spec 3): their ids and icons.
-const BUTTONS: [(&str, &str); 5] = [
-    ("previous", "icons/previous.svg"),
-    ("play", "icons/play.svg"),
-    ("pause", "icons/pause.svg"),
-    ("stop", "icons/stop.svg"),
-    ("next", "icons/next.svg"),
+/// The transport buttons, left to right (spec 3): their ids, icons, and what
+/// their tooltips say (the keys of spec 7).
+const BUTTONS: [(&str, &str, &str); 5] = [
+    ("previous", "icons/previous.svg", "Previous (Z)"),
+    ("play", "icons/play.svg", "Play (X)"),
+    ("pause", "icons/pause.svg", "Pause (C)"),
+    ("stop", "icons/stop.svg", "Stop (V)"),
+    ("next", "icons/next.svg", "Next (B)"),
 ];
+
+/// The look of the app's outlined buttons: in `line`, lit by the hover colour.
+pub(super) fn outlined(button: Stateful<Div>) -> Stateful<Div> {
+    button
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(hsla(LINE))
+        .bg(hsla(BODY))
+        .cursor_pointer()
+        .hover(|style| style.bg(hsla(HOVER)))
+}
 
 /// What a slider shows: its place, the filled span as fractions of its
 /// width, where the thumb sits, the fill and thumb colour (passport: `text`
@@ -119,18 +134,9 @@ impl Player {
             )
     }
 
-    /// A square button outlined in `line`, lit by the hover colour.
+    /// A square button at `rect` of its section.
     pub(crate) fn button(&self, id: &'static str, rect: Rect) -> Stateful<Div> {
-        self.place(rect)
-            .id(id)
-            .flex()
-            .items_center()
-            .justify_center()
-            .border_1()
-            .border_color(hsla(LINE))
-            .bg(hsla(BODY))
-            .cursor_pointer()
-            .hover(|style| style.bg(hsla(HOVER)))
+        outlined(self.place(rect).id(id))
     }
 
     fn icon_button(
@@ -178,22 +184,23 @@ impl Player {
         };
 
         let mut buttons = Vec::new();
-        for (i, (id, icon)) in BUTTONS.iter().enumerate() {
+        for (i, (id, icon, says)) in BUTTONS.iter().enumerate() {
             let x = layout::PREVIOUS_X + i as f32 * (layout::BUTTON.0 + 2.);
             let active = match *id {
                 "play" => status == Status::Playing,
                 "pause" => status == Status::Paused,
                 _ => false,
             };
-            let button = self.icon_button(id, icon, x, active).on_click(cx.listener(
-                move |this, _, window, cx| match i {
+            let button = self
+                .icon_button(id, icon, x, active)
+                .tooltip(tip(*says))
+                .on_click(cx.listener(move |this, _, window, cx| match i {
                     0 => this.previous(cx),
                     1 => this.play_here(window, cx),
                     2 => this.pause(cx),
                     3 => this.stop(cx),
                     _ => this.next(cx),
-                },
-            ));
+                }));
             buttons.push(button);
         }
 
@@ -220,11 +227,12 @@ impl Player {
             .children(buttons)
             .child(
                 self.icon_button("open", "icons/open.svg", layout::OPEN_X, false)
+                    .tooltip(tip("Open files (L)"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_files(window, cx))),
             )
             .child(
                 self.icon_button("shuffle", "icons/shuffle.svg", layout::SHUFFLE_X, shuffle)
-                    .tooltip(|window, cx| Tooltip::new("Shuffle").build(window, cx))
+                    .tooltip(tip("Shuffle (S)"))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_shuffle(cx))),
             )
             .child(
@@ -234,7 +242,7 @@ impl Player {
                     layout::REPEAT_X,
                     repeat != Repeat::Off,
                 )
-                .tooltip(move |window, cx| Tooltip::new(repeat.label()).build(window, cx))
+                .tooltip(tip(format!("{} (R)", repeat.label())))
                 .on_click(cx.listener(|this, _, _, cx| this.cycle_repeat(cx))),
             )
             .child(

@@ -19,27 +19,17 @@ pub struct Resume {
 /// The remembered track, or none when there is none or the file can't be
 /// read; a position that isn't a number starts the track from its start.
 pub fn load(path: &Path) -> Option<Resume> {
-    let text = std::fs::read_to_string(path).ok()?;
-    match serde_json::from_str::<Resume>(&text) {
-        Ok(mut resume) => {
-            if !resume.position.is_finite() || resume.position < 0. {
-                resume.position = 0.;
-            }
-            Some(resume)
-        }
-        Err(e) => {
-            log::warn!("cannot read {}: {e}", path.display());
-            None
-        }
+    let mut resume = crate::config::read_data(path, |text| serde_json::from_str::<Resume>(text))?;
+    if !resume.position.is_finite() || resume.position < 0. {
+        resume.position = 0.;
     }
+    Some(resume)
 }
 
 /// Write the track and position through a temporary file.
 pub fn save(path: &Path, resume: &Resume) -> Result<()> {
     let text = serde_json::to_string(resume).context("serialize the resume point")?;
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, text).with_context(|| format!("cannot write {}", temp.display()))?;
-    std::fs::rename(&temp, path).with_context(|| format!("cannot replace {}", path.display()))
+    crate::config::write_atomic(path, &text)
 }
 
 /// Forget the track: nothing played, or Resume is off.
@@ -90,6 +80,9 @@ mod tests {
         let path = temp("broken");
         std::fs::write(&path, "{\"track\": ").unwrap();
         assert_eq!(load(&path), None);
+        let aside = path.with_extension("json.damaged");
+        assert!(aside.exists() && !path.exists(), "kept aside");
+        let _ = std::fs::remove_file(aside);
         std::fs::write(&path, r#"{"track": "a.mp3", "position": -4}"#).unwrap();
         assert_eq!(load(&path).unwrap().position, 0.);
         clear(&path);

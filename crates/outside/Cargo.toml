@@ -1,0 +1,22 @@
+[package]
+name = "outside"
+# The app's own version: MCP tells it to clients.
+version.workspace = true
+edition = "2024"
+description = "Commands from outside for a desktop app: an AI agent, a script or another program reaches the running copy and gets an answer."
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lints.clippy]
+allow_attributes_without_reason = "deny"
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+# In the order they are written, so an answer begins with what matters.
+serde_json = { version = "1.0.151", features = ["preserve_order"] }
+
+# The named pipe, open to the same user only, and the code page of the console.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading"] }
+# Starting the app through Explorer, which is COM.
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

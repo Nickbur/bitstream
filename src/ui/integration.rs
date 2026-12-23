@@ -5,6 +5,7 @@
 //! restart (spec 2, 7, 8, 9, 11).
 
 use super::card::{self, CardText};
+use super::from_outside::Loading;
 use super::playlist_ops::Insert;
 use super::settings_window::{self, Change, SettingsWindow};
 use super::{Player, Track, platform};
@@ -178,11 +179,29 @@ impl Player {
                 self.bars.clear();
             }
             Change::UpdateCheck(on) => self.settings.update_check = on,
+            Change::TellAiAgents(on) => {
+                if let Err(why) = self.tell_ai_agents(on) {
+                    log::warn!("{why}");
+                }
+            }
             Change::Hotkey(action, hotkey) => self.settings.hotkeys.set(action, hotkey),
             Change::ResetHotkeys => self.settings.hotkeys = crate::hotkeys::Bindings::default(),
         }
         self.save_settings();
         cx.notify();
+    }
+
+    /// Put the guide for AI agents in, or take it away (spec 8.1, BS64): the
+    /// folders it went to or left.
+    pub(crate) fn tell_ai_agents(&mut self, on: bool) -> Result<Vec<PathBuf>, String> {
+        self.settings.tell_ai_agents = on;
+        let (Some(home), Some(program)) = (self.home.clone(), crate::skill::program()) else {
+            return Err("The home folder isn't known, so the guide has nowhere to go.".into());
+        };
+        let done = crate::skill::put(on, &home, &program)
+            .map_err(|e| format!("Couldn't change the guide for AI agents: {e}"))?;
+        self.settings.skill_version = on.then(|| crate::skill::VERSION.to_string());
+        Ok(done.changed)
     }
 
     /// Title bar menu, Settings... (spec 11): open the Settings window, or
@@ -198,7 +217,8 @@ impl Player {
         self.settings_window = None;
         let player = cx.entity();
         let display = window.display(cx).map(|display| display.id());
-        let size = settings_window::window_size(self.settings.scale);
+        let room = settings_window::work_area(window, cx);
+        let size = settings_window::window_size(self.settings.scale, room);
         let opening = Opening::centered(display, size, cx);
         let options = WindowOptions {
             window_bounds: Some(opening.bounds),
@@ -270,7 +290,9 @@ impl Player {
         }
         self.engine
             .cue(track.for_engine(), track.start() + resume.position);
+        self.loading = Some(Loading::Resume);
         self.track_came = Advance::User;
+        self.listening = super::transport::listening_to(&track);
         self.track = Some(track);
         self.reveal_current();
     }

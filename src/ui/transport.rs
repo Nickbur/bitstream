@@ -2,11 +2,13 @@
 //! previous, next, open, seek, volume and balance, between the playlist and
 //! the engine; and the sliders' drags.
 
+use super::from_outside::Loading;
 use super::play_state::Skip;
 use super::{Drag, Link, Player, Track};
 use crate::audio::{Event, Input, Status, StreamInfo};
 use crate::eq;
-use crate::playlist::{Advance, Location};
+use crate::playlist::{Advance, Location, Repeat};
+use crate::plays::Listening;
 use crate::settings;
 use gpui_kit::*;
 use std::time::{Duration, Instant};
@@ -53,19 +55,33 @@ pub(crate) fn displayed_position(
 
 /// Left and Right seek by this much (spec 7).
 const SEEK_STEP: f64 = 5.;
+/// What the title says when a track should play and no output device opens
+/// (spec 3, Errors: what happened and what to do).
+const NO_OUTPUT: &str =
+    "No sound output: connect speakers or headphones, or choose a device in Settings, Playback";
 /// Up and Down move the volume by this much.
 const VOLUME_STEP: f32 = 0.05;
 /// An equalizer slider's thumb is this tall; its centre follows the pointer.
 pub(crate) const EQ_THUMB: f32 = 6.;
 
-/// The playlist's height while its bottom edge is dragged (spec 2): the
-/// height at the press plus how far the pointer has gone since, in design
-/// units, kept to the `room` the screen leaves and to its range. The pointer
-/// runs ahead of the window, below its bottom edge, and the window catches
-/// up (BS35).
-fn stretched(height: f32, from: f32, pointer: f32, scale: f32, room: Option<f32>) -> f32 {
-    let height = height + (pointer - from) / scale;
+/// The playlist's height while an edge of the window is dragged (spec 2): the
+/// height at the press plus how far the pointer has taken the edge outward
+/// since (down for the bottom edge, up for the top one), in pixels turned
+/// into design units, kept to the `room` the screen leaves and to its range.
+/// The pointer runs ahead of the window, past its edge, and the window
+/// catches up (BS35).
+fn stretched(height: f32, outward: f32, scale: f32, room: Option<f32>) -> f32 {
+    let height = height + outward / scale;
     settings::playlist_height(room.map_or(height, |room| height.min(room)))
+}
+
+/// Where the pointer is on the screen, in pixels counted down: the system's
+/// own reading, which the window moving under the pointer doesn't change.
+/// Without one (the tests' windows), GPUI's: the window's place plus the
+/// pointer's place in it.
+pub(crate) fn screen_y(window: &Window, position: Point<Pixels>) -> f32 {
+    super::platform::pointer_y(super::platform::native(window))
+        .unwrap_or_else(|| f32::from(window.bounds().origin.y + position.y))
 }
 
 /// Whether Play in the window opens files instead (G11): the playlist is
@@ -94,6 +110,11 @@ pub(crate) fn seek_hint(
     } else {
         None
     }
+}
+
+/// The count of what is heard of `track`; none for a station.
+pub(crate) fn listening_to(track: &Track) -> Option<Listening> {
+    track.location.file().map(|_| Listening::to(track.key()))
 }
 
 impl Player {
@@ -149,6 +170,7 @@ impl Player {
     fn play_chosen(&mut self, came: Advance) {
         if let Some(track) = self.take_current(came) {
             self.engine.load(track.for_engine(), true);
+            self.loading = Some(Loading::Play);
         }
     }
 
@@ -175,6 +197,7 @@ impl Player {
         if self.eq.track_started(&key) {
             self.save_equalizer();
         }
+        self.listening = listening_to(&track);
         self.track = Some(track.clone());
         self.reveal_current();
         Some(track)
@@ -190,8 +213,22 @@ impl Player {
     /// reached on its own that can't play is passed over when the engine
     /// reports it (`take_engine_events`).
     pub(crate) fn advance(&mut self, how: Advance) {
+        self.advance_repeating(how, self.settings.repeat);
+    }
+
+    /// Leave a track that failed on its own for what follows it. Repeat one
+    /// would pick the same track again, so it is left out of this pick.
+    fn pass_over(&mut self) {
+        let repeat = match self.settings.repeat {
+            Repeat::One => Repeat::Off,
+            repeat => repeat,
+        };
+        self.advance_repeating(Advance::TrackEnd, repeat);
+    }
+
+    fn advance_repeating(&mut self, how: Advance, repeat: Repeat) {
         let mut pick = self.pick();
-        let (repeat, shuffle) = (self.settings.repeat, self.settings.shuffle);
+        let shuffle = self.settings.shuffle;
         if self
             .playlist
             .next(how, repeat, shuffle, &mut pick)
@@ -215,12 +252,18 @@ impl Player {
                 .upcoming(self.settings.repeat, self.settings.shuffle, &mut pick)?;
         self.playlist
             .get(index)
+            .filter(|entry| {
+                entry
+                    .location
+                    .file()
+                    .is_none_or(|file| !self.binning.iter().any(|binned| binned == file))
+            })
             .map(|entry| Track::of(entry).for_engine())
     }
 
     /// Tell the engine what comes next when that changed: the playlist,
     /// the queue, shuffle or repeat moved, or a new track started.
-    fn sync_next(&mut self) {
+    pub(crate) fn sync_next(&mut self) {
         let next = self.upcoming();
         if self.next_sent.as_ref() != Some(&next) {
             self.engine.set_next(next.clone());
@@ -280,6 +323,7 @@ impl Player {
 
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
         self.engine.stop();
+        self.loading = None;
         cx.notify();
     }
 
@@ -326,6 +370,14 @@ impl Player {
         }
     }
 
+    /// Jump to `secs` into the current track, as the system media panel's
+    /// slider asks; where a seek can't happen nothing moves.
+    pub(crate) fn seek_in_track(&mut self, secs: f64, cx: &mut Context<Self>) {
+        if let Some(length) = self.current_duration().filter(|length| *length > 0.) {
+            self.seek_to((secs / length) as f32, cx);
+        }
+    }
+
     /// Ask the engine to go to `secs` of the file, and show that place at
     /// once: the thumb, the fill and the clock stand there until the engine
     /// has gone (BS51).
@@ -355,21 +407,34 @@ impl Player {
     /// Up and Down: the volume by a twentieth.
     pub(crate) fn nudge_volume(&mut self, step: i8, cx: &mut Context<Self>) {
         let volume = self.settings.volume + f32::from(step) * VOLUME_STEP;
+        self.volume_to(volume, cx);
+    }
+
+    /// Set the volume without a drag: the readout shows it for a moment, as
+    /// after one.
+    pub(crate) fn volume_to(&mut self, volume: f32, cx: &mut Context<Self>) {
         self.set_volume(volume);
-        self.readout = Some((
-            crate::format::volume(self.settings.volume),
-            Instant::now() + READOUT_LINGER,
-        ));
+        self.finish_slider(crate::format::volume(self.settings.volume), cx);
+    }
+
+    /// The same for the balance.
+    pub(crate) fn balance_to(&mut self, balance: f32, cx: &mut Context<Self>) {
+        self.set_balance(balance);
+        self.finish_slider(crate::format::balance(self.settings.balance), cx);
+    }
+
+    fn finish_slider(&mut self, readout: String, cx: &mut Context<Self>) {
+        self.readout = Some((readout, Instant::now() + READOUT_LINGER));
         self.save_settings();
         cx.notify();
     }
 
-    fn set_volume(&mut self, volume: f32) {
+    pub(super) fn set_volume(&mut self, volume: f32) {
         self.settings.volume = volume.clamp(0., 1.);
         self.engine.set_volume(self.settings.volume);
     }
 
-    fn set_balance(&mut self, balance: f32) {
+    pub(super) fn set_balance(&mut self, balance: f32) {
         // The middle snaps, so centre is easy to find by hand.
         let balance = if balance.abs() < 0.08 { 0. } else { balance };
         self.settings.balance = balance.clamp(-1., 1.);
@@ -442,9 +507,15 @@ impl Player {
                     .set_slider(slider, eq::db_at(self.eq_fraction(position.y)));
                 Some(super::equalizer::readout(slider, self.eq.curve.get(slider)))
             }
-            Drag::PlaylistEdge { from, height } => {
+            Drag::BottomEdge { from, height } => {
                 if let Some(window) = window {
                     self.stretch_playlist(height, from, f32::from(position.y), window, cx);
+                }
+                None
+            }
+            Drag::TopEdge { from, height } => {
+                if let Some(window) = window {
+                    self.stretch_from_top(height, from, position, window, cx);
                 }
                 None
             }
@@ -469,10 +540,37 @@ impl Player {
             let top = window.bounds().origin.y;
             f32::from(bottom - top) / self.scale() - super::layout::SECTIONS_TOP
         });
-        let height = stretched(height, from, pointer, self.scale(), room);
+        let height = stretched(height, pointer - from, self.scale(), room);
         if height != self.settings.playlist_height {
             self.settings.playlist_height = height;
             window.resize(self.window_size());
+        }
+    }
+
+    /// The window's top edge moved with the pointer, pressed at `from` (see
+    /// [`Drag::TopEdge`]) when the playlist was `height` tall: the playlist
+    /// follows and the window grows or shrinks upward with its bottom in
+    /// place, its top no higher than the top of the screen's work area,
+    /// under the macOS menu bar.
+    fn stretch_from_top(
+        &mut self,
+        height: f32,
+        from: f32,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &App,
+    ) {
+        let native = super::platform::native(window);
+        let room = super::platform::tallest_keeping_bottom(native)
+            .map(|tallest| tallest / self.scale() - super::layout::SECTIONS_TOP);
+        let pointer = screen_y(window, position);
+        let height = stretched(height, from - pointer, self.scale(), room);
+        if height != self.settings.playlist_height {
+            self.settings.playlist_height = height;
+            let size = self.window_size();
+            if !super::platform::resize_keeping_bottom(native, f32::from(size.height), cx) {
+                window.resize(size);
+            }
         }
     }
 
@@ -491,7 +589,7 @@ impl Player {
                 self.linger_readout();
                 self.save_equalizer();
             }
-            Some(Drag::PlaylistEdge { .. }) => self.save_settings(),
+            Some(Drag::BottomEdge { .. } | Drag::TopEdge { .. }) => self.save_settings(),
             None => {}
         }
         cx.notify();
@@ -510,7 +608,11 @@ impl Player {
     }
 
     pub(crate) fn cycle_repeat(&mut self, cx: &mut Context<Self>) {
-        self.settings.repeat = self.settings.repeat.next();
+        self.set_repeat(self.settings.repeat.next(), cx);
+    }
+
+    pub(crate) fn set_repeat(&mut self, repeat: Repeat, cx: &mut Context<Self>) {
+        self.settings.repeat = repeat;
         self.save_settings();
         cx.notify();
     }
@@ -531,6 +633,14 @@ impl Player {
         }
         self.save_settings();
         window.resize(self.window_size());
+        // Hidden, the playlist takes the question over it along: not asked.
+        if let Some(asked) = self.question.as_ref()
+            && !self.settings.show_playlist
+        {
+            asked
+                .view
+                .update(cx, |question, cx| question.cancel(window, cx));
+        }
         cx.notify();
     }
 
@@ -562,15 +672,25 @@ impl Player {
             match event {
                 Event::Loaded(info) => {
                     self.failures = 0;
-                    self.link = None;
+                    self.loading = None;
+                    // A station's name takes the title from its start.
+                    if self.link.take().is_some() {
+                        self.title_offset = 0.;
+                    }
                     self.learn(&info);
                 }
                 Event::Advanced(token, info) => self.advanced(token, &info),
                 Event::Failed(input, error) => {
-                    let ours = self
-                        .track
-                        .as_ref()
-                        .is_some_and(|track| track.for_engine().input == input);
+                    let ours = self.track.as_ref().is_some_and(|track| {
+                        let loaded = track.for_engine().input;
+                        // A file of several songs started before it was read
+                        // was loaded as a file; it is its first song now.
+                        loaded == input
+                            || matches!(
+                                (&loaded, &input),
+                                (Input::Song(a, 0), Input::File(b)) if a == b
+                            )
+                    });
                     if !ours {
                         continue;
                     }
@@ -588,12 +708,13 @@ impl Player {
                         (Input::Stream(url), None) => format!("{url}: {}", error.reason()),
                     };
                     self.error = Some(name);
+                    self.loading = None;
                     self.link = None;
                     if let Some(track) = &self.track {
                         self.playlist.mark_failed(track.id, true);
                     }
                     if self.passes_failure() {
-                        self.advance(Advance::TrackEnd);
+                        self.pass_over();
                     }
                 }
                 Event::Finished => self.advance(Advance::TrackEnd),
@@ -601,7 +722,12 @@ impl Player {
                     self.stream_title = Some(title);
                     self.title_offset = 0.;
                 }
-                Event::Reconnecting => self.link = Some(Link::Reconnecting),
+                Event::Reconnecting => {
+                    self.link = Some(Link::Reconnecting);
+                    self.title_offset = 0.;
+                }
+                // The engine keeps trying and plays once a device is there.
+                Event::NoOutput => self.show_notice(NO_OUTPUT.to_string()),
                 // The music plays on through the mixer; the title says why
                 // for a while (spec 9).
                 #[cfg(windows)]
@@ -618,9 +744,10 @@ impl Player {
         self.failures = 0;
         match self.playlist.index_of(token) {
             Some(index) => {
-                self.playlist.heard(index);
+                self.playlist.heard(index, self.settings.shuffle);
                 self.take_current(Advance::TrackEnd);
                 // It is heard already, a station too.
+                self.loading = None;
                 self.link = None;
                 self.learn(info);
             }
@@ -686,21 +813,44 @@ mod tests {
     /// before the window catches up; the section follows it all the way.
     #[test]
     fn the_playlist_follows_the_pointer_below_the_window() {
-        assert_eq!(stretched(240., 420., 700., 1., None), 520.);
+        assert_eq!(stretched(240., 700. - 420., 1., None), 520.);
         assert_eq!(
-            stretched(240., 420., 1200., 1., Some(600.)),
+            stretched(240., 1200. - 420., 1., Some(600.)),
             600.,
             "the screen ends"
         );
         // At 85% the pointer's pixels are fewer design units' worth.
-        assert!((stretched(240., 357., 527., 0.85, None) - 440.).abs() < 1e-3);
+        assert!((stretched(240., 527. - 357., 0.85, None) - 440.).abs() < 1e-3);
         assert_eq!(
-            stretched(240., 420., 300., 1., None),
+            stretched(240., 300. - 420., 1., None),
             120.,
             "shorter, to its lowest"
         );
-        assert_eq!(stretched(240., 420., 100., 1., None), PLAYLIST_MIN_HEIGHT);
-        assert_eq!(stretched(240., 0., 1e6, 1., None), PLAYLIST_MAX_HEIGHT);
+        assert_eq!(stretched(240., 100. - 420., 1., None), PLAYLIST_MIN_HEIGHT);
+        assert_eq!(stretched(240., 1e6, 1., None), PLAYLIST_MAX_HEIGHT);
+    }
+
+    /// BS66: the window's top edge, pressed at screen y 300, goes up to 180
+    /// and the playlist grows by those 120 pixels; down to 400, it shrinks by
+    /// 100. The top of the work area stops it like the screen's bottom stops
+    /// the bottom edge.
+    #[test]
+    fn the_top_edge_stretches_the_playlist_the_other_way() {
+        let (from, height) = (300., 240.);
+        assert_eq!(stretched(height, from - 180., 1., None), 360.);
+        assert_eq!(stretched(height, from - 400., 1., None), 140.);
+        assert_eq!(
+            stretched(height, from - 20., 1., Some(310.)),
+            310.,
+            "the work area's top"
+        );
+        assert_eq!(
+            stretched(height, from - 1000., 1., None),
+            PLAYLIST_MIN_HEIGHT,
+            "no shorter than its lowest"
+        );
+        // At 200% two pixels are one design unit.
+        assert_eq!(stretched(height, from - 180., 2., None), 300.);
     }
 
     #[test]

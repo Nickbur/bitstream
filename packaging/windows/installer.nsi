@@ -518,6 +518,11 @@ Section Install
     ${EndIf}
   ${EndIf}
 
+  ; Bitstream: an AI chat keeps `bitstream-do mcp` running for as long as it
+  ; is open, and a running program's file can't be replaced. It is ended;
+  ; the chat starts it again with its next request.
+  nsExec::Exec 'taskkill /F /IM bitstream-do.exe'
+
   !insertmacro CheckIfAppIsRunning
 
   ; Copy main executable
@@ -544,6 +549,10 @@ Section Install
   ; `file-associations` in Cargo.toml is for the macOS Info.plist only. The
   ; same run moves an Explorer menu the user turned on to this copy.
   ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --register-file-types'
+
+  ; Bitstream: the guide AI agents read (spec 8.1), into their folders in the
+  ; user's home, unless the user switched it off in Settings.
+  ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --register-skill'
 
   ; Register deep links
   {{#each deep_link_protocols as |protocol| ~}}
@@ -644,16 +653,20 @@ Section Uninstall
   ${EndIf}
 
   ; Bitstream: a real uninstall takes away the file types the installer
-  ; registered and the Explorer menu entries Settings, File types may have
-  ; added; they would point at a program that is gone. An old version making
+  ; registered, the Explorer menu entries Settings, File types may have added
+  ; and the guide for AI agents; they would point at a program that is gone. An old version making
   ; way for a new one (/UPDATE) leaves both: the new installer registers the
   ; types again and moves the menu to its own copy, so the user's choices stay.
   ClearErrors
   ${GetOptions} $CMDLINE "/UPDATE" $R0
   ${If} ${Errors}
   ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-    ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --remove-file-types --remove-explorer-menu'
+    ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --remove-file-types --remove-explorer-menu --remove-skill'
   ${EndIf}
+
+  ; Bitstream: `bitstream-do` an AI chat keeps running would stay behind with
+  ; its folder (see the Install section).
+  nsExec::Exec 'taskkill /F /IM bitstream-do.exe'
 
   !insertmacro CheckIfAppIsRunning
 
@@ -713,6 +726,9 @@ Section Uninstall
   ${GetOptions} $CMDLINE "/UPDATE" $R0
   ${If} ${Errors}
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
+    ; Task Manager's Startup tab keeps its own on/off for the entry
+    ; (src/autostart.rs writes it too).
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "${PRODUCTNAME}"
     ; The install location the installer recorded, and the publisher key if
     ; no other app of the same publisher is left in it.
     DeleteRegKey HKCU "${MANUPRODUCTKEY}"

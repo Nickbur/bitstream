@@ -73,6 +73,16 @@ describe('package manager manifests', () => {
         expect(manifest.autoupdate.architecture['64bit'].url).toContain('/v$version/');
     });
 
+    it('puts bitstream-do on the PATH and clears the way before Scoop removes the files', () => {
+        const manifest = JSON.parse(scoopManifest({ version: '1.2.0', hash: 'abc' }));
+        expect(manifest.bin).toEqual(['bitstream-do.exe']);
+        const [quit, mcp, skill] = manifest.pre_uninstall;
+        expect(quit).toContain('"$dir\\bitstream.exe" -ArgumentList \'--quit\'');
+        expect(quit).toMatch(/^Start-Process -Wait /);
+        expect(mcp).toContain('Get-Process bitstream-do');
+        expect(skill).toContain("'--remove-skill'");
+    });
+
     it('gives the cask one disk image per architecture and removes its data on zap', () => {
         const cask = homebrewCask({ version: '1.2.0', armHash: 'arm', intelHash: 'intel' });
         expect(cask).toContain('version "1.2.0"');
@@ -80,6 +90,14 @@ describe('package manager manifests', () => {
         expect(cask).toContain('intel: "intel"');
         expect(cask).toContain('Bitstream-mac-#{arch}.dmg');
         expect(cask).toContain('~/Library/Application Support/net.burakov.Bitstream');
+    });
+
+    it('leaves upgrades to the app, puts bitstream-do on the PATH and takes the AI guide away', () => {
+        const cask = homebrewCask({ version: '1.2.0', armHash: 'arm', intelHash: 'intel' });
+        expect(cask).toContain('auto_updates true');
+        expect(cask).toContain('binary "#{appdir}/Bitstream.app/Contents/MacOS/bitstream-do"');
+        expect(cask).toContain('executable:   "#{appdir}/Bitstream.app/Contents/MacOS/bitstream"');
+        expect(cask).toContain('args:         ["--remove-skill"]');
     });
 
     it('describes a per-user NSIS installer to winget, with an upper-case hash', () => {

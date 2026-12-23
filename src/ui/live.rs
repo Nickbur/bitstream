@@ -10,6 +10,9 @@ use crate::vis;
 use gpui_kit::*;
 use std::time::{Duration, Instant};
 
+/// Two asks for a frame this close together are one frame.
+const SAME_FRAME: Duration = Duration::from_millis(2);
+
 /// How often the clock and the play state icon look again when nothing
 /// moves each frame: the clock changes by the second, a paused one blinks
 /// twice a second.
@@ -30,8 +33,6 @@ pub(crate) enum Piece {
 pub(crate) struct PlayerPiece {
     player: WeakEntity<Player>,
     piece: Piece,
-    /// A timer is out to draw this part again.
-    pending: bool,
     /// A cached part is drawn again when the player changes.
     watching: Option<Subscription>,
 }
@@ -41,7 +42,6 @@ impl PlayerPiece {
         PlayerPiece {
             player,
             piece,
-            pending: false,
             watching: None,
         }
     }
@@ -55,32 +55,49 @@ impl PlayerPiece {
             self.watching = Some(cx.observe(&player, |_, _, cx| cx.notify()));
         }
     }
+}
 
-    /// Ask for the next draw: at once for the display's next frame, or after
-    /// `wait`.
-    fn schedule(&mut self, wait: Option<Duration>, window: &mut Window, cx: &mut Context<Self>) {
-        match wait {
-            None => {}
-            Some(wait) if wait.is_zero() => window.request_animation_frame(),
-            Some(wait) => {
-                if self.pending {
+impl Player {
+    /// Draw what moves again after `wait`: at once for the display's next
+    /// frame. There is one timer for all of it. With one each, two parts that
+    /// started apart drew the whole window twice as often on a display faster
+    /// than 60 Hz (BS47).
+    pub(crate) fn draw_again(
+        &mut self,
+        wait: Duration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if wait.is_zero() {
+            window.request_animation_frame();
+            return;
+        }
+        let due = cx.background_executor().now() + wait;
+        if self
+            .next_draw
+            .is_some_and(|pending| pending <= due + SAME_FRAME)
+        {
+            return;
+        }
+        self.next_draw = Some(due);
+        #[cfg(test)]
+        renders::note_frame_asked();
+        cx.spawn(async move |this: WeakEntity<Player>, cx: &mut AsyncApp| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |player, cx| {
+                // A sooner frame was asked for meanwhile: its timer draws.
+                if player.next_draw != Some(due) {
                     return;
                 }
-                self.pending = true;
-                #[cfg(test)]
-                renders::note_frame_asked();
-                cx.spawn(
-                    async move |this: WeakEntity<PlayerPiece>, cx: &mut AsyncApp| {
-                        cx.background_executor().timer(wait).await;
-                        let _ = this.update(cx, |this, cx| {
-                            this.pending = false;
-                            cx.notify();
-                        });
-                    },
-                )
-                .detach();
-            }
-        }
+                player.next_draw = None;
+                player.left_view.update(cx, |_, cx| cx.notify());
+                player.right_view.update(cx, |_, cx| cx.notify());
+                if std::mem::take(&mut player.row_moves) {
+                    player.playlist_view.update(cx, |_, cx| cx.notify());
+                }
+            });
+        })
+        .detach();
     }
 }
 
@@ -111,7 +128,10 @@ impl Render for PlayerPiece {
                         player.last_frame = None;
                         None
                     };
-                    (element, wait)
+                    if let Some(wait) = wait {
+                        player.draw_again(wait, window, pcx);
+                    }
+                    element
                 }
                 Piece::Right => {
                     if hidden {
@@ -126,19 +146,16 @@ impl Render for PlayerPiece {
                         player.last_title_frame = None;
                         None
                     };
-                    (element, wait)
+                    if let Some(wait) = wait {
+                        player.draw_again(wait, window, pcx);
+                    }
+                    element
                 }
-                Piece::Main => (player.main_section(pcx).into_any_element(), None),
-                Piece::Playlist => (player.playlist_section(pcx).into_any_element(), None),
+                Piece::Main => player.main_section(pcx).into_any_element(),
+                Piece::Playlist => player.playlist_section(pcx).into_any_element(),
             }
         });
-        match built {
-            Ok((element, wait)) => {
-                self.schedule(wait, window, cx);
-                element
-            }
-            Err(_) => div().into_any_element(),
-        }
+        built.unwrap_or_else(|_| div().into_any_element())
     }
 }
 

@@ -12,7 +12,9 @@ pub mod reader;
 pub mod scan;
 pub mod store;
 
-pub use edit::{Added, CopyText, Deletion, Reveal, SortKey, natural_cmp};
+pub use edit::{
+    Added, CopyText, Deletion, Reveal, RevealPlan, SortKey, natural_cmp, plan_reveal, search,
+};
 
 use crate::media::TrackMeta;
 use serde::{Deserialize, Serialize};
@@ -68,14 +70,7 @@ impl Location {
     pub fn parse(text: &str) -> Location {
         let text = text.trim();
         if let Some(rest) = text.strip_prefix("file://") {
-            // file:///C:/Music/a.mp3 and file:///home/a.mp3 both keep one
-            // leading slash for Unix paths and none before a drive letter.
-            let path = percent_decode(rest);
-            let path = match path.strip_prefix('/') {
-                Some(after) if after.as_bytes().get(1) == Some(&b':') => after.to_string(),
-                _ => path,
-            };
-            return Location::File(PathBuf::from(path));
+            return Location::File(PathBuf::from(file_url_path(rest, cfg!(windows))));
         }
         match text.split_once("://") {
             Some((scheme, _))
@@ -126,6 +121,32 @@ impl Location {
             Location::File(path) => path.to_string_lossy().into_owned(),
             Location::Url(url) => url.clone(),
         }
+    }
+}
+
+/// The path a `file://` URL names, `rest` being what follows the two
+/// slashes. A host other than localhost is a network share, which `windows`
+/// writes as a UNC path.
+fn file_url_path(rest: &str, windows: bool) -> String {
+    let decoded = percent_decode(rest);
+    let (host, path) = decoded.split_at(decoded.find('/').unwrap_or(decoded.len()));
+    // A drive letter after two slashes is a sloppy local path, not a host.
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        // file:///C:/Music/a.mp3 and file:///home/a.mp3 both keep one
+        // leading slash for Unix paths and none before a drive letter.
+        return match path.strip_prefix('/') {
+            Some(after) if after.as_bytes().get(1) == Some(&b':') => after.to_string(),
+            _ => path.to_string(),
+        };
+    }
+    if host.as_bytes().get(1) == Some(&b':') {
+        return decoded;
+    }
+    let share = format!("//{host}{path}");
+    if windows {
+        share.replace('/', "\\")
+    } else {
+        share
     }
 }
 
@@ -369,6 +390,14 @@ impl Playlist {
         self.played = round.played.iter().filter_map(id).collect();
         self.history = round.history.iter().filter_map(id).collect();
         self.forward = round.forward.iter().filter_map(id).collect();
+        self.trim_history();
+    }
+
+    /// Previous goes back at most as many tracks as the list holds, so the
+    /// history and what `playlist.json` keeps of it stay bounded.
+    fn trim_history(&mut self) {
+        let extra = self.history.len().saturating_sub(self.entries.len());
+        self.history.drain(..extra);
     }
 
     /// Whether the round changed since the last ask: the window saves the
@@ -417,14 +446,36 @@ impl Playlist {
 
     /// The engine's hand-over to the track it opened ahead is heard: current
     /// as `next` would have made it, so a track from the forward history
-    /// plays on through it (spec 9, BS42).
-    pub fn heard(&mut self, index: usize) {
+    /// plays on through it (spec 9, BS42). With `shuffle`, a track that had
+    /// played in a round with nothing left starts the next one, as `next`
+    /// does (BS32).
+    pub fn heard(&mut self, index: usize, shuffle: bool) {
         let ahead = self.forward.iter().rev().find_map(|&id| self.index_of(id));
         if ahead == Some(index) {
             self.step_forward(index);
-        } else {
-            self.set_current(index);
+            return;
         }
+        if shuffle && self.starts_new_round(index) {
+            self.played.clear();
+        }
+        self.set_current(index);
+    }
+
+    /// Whether playing `index` begins a new shuffle round: it has played
+    /// already and no other track is left. A queued track or the current one
+    /// played again says nothing about the round.
+    fn starts_new_round(&self, index: usize) -> bool {
+        let Some(id) = self.entries.get(index).map(|entry| entry.id) else {
+            return false;
+        };
+        self.current_index != Some(index)
+            && !self.queue.contains(&id)
+            && self.played.contains(&id)
+            && self
+                .entries
+                .iter()
+                .enumerate()
+                .all(|(i, entry)| Some(i) == self.current_index || self.played.contains(&entry.id))
     }
 
     /// Make `index`, the last valid track of the forward history, current;
@@ -454,6 +505,7 @@ impl Playlist {
             && current != id
         {
             self.history.push(current);
+            self.trim_history();
         }
         self.current = Some(id);
         self.current_index = Some(index);
@@ -611,6 +663,21 @@ impl Playlist {
         }
     }
 
+    /// Put these tracks into the queue, in this order, or take them out
+    /// (spec 8.1). A track queued already keeps its place.
+    pub fn set_queued(&mut self, ids: &[u64], on: bool) {
+        for &id in ids {
+            let at = self.queue.iter().position(|&queued| queued == id);
+            match (at, on) {
+                (None, true) => self.queue.push(id),
+                (Some(at), false) => {
+                    self.queue.remove(at);
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// The track's place in the queue, from 1.
     pub fn queue_number(&self, id: u64) -> Option<usize> {
         self.queue
@@ -678,6 +745,7 @@ impl Playlist {
         self.queue.retain(|id| ids.contains(id));
         let round = (self.history.len(), self.played.len());
         self.history.retain(|id| ids.contains(id));
+        self.trim_history();
         self.played.retain(|id| ids.contains(id));
         self.round_changed |= round != (self.history.len(), self.played.len());
         if self.anchor.is_some_and(|id| !ids.contains(&id)) {
@@ -1022,12 +1090,12 @@ mod tests {
         playlist.previous(true);
         let ahead = playlist.upcoming(Repeat::Off, true, &mut last).unwrap();
         // The engine heard its gapless hand-over: same as Next.
-        playlist.heard(ahead);
+        playlist.heard(ahead, true);
         assert_eq!(playlist.round().forward, [5], "one track replayed");
         assert_eq!(next_in_shuffle(&mut playlist), Some(5));
         // A hand-over to something else (a track that left) is a pick.
         playlist.previous(true);
-        playlist.heard(1);
+        playlist.heard(1, true);
         assert!(playlist.round().forward.is_empty());
     }
 
@@ -1116,6 +1184,65 @@ mod tests {
             }
         );
         assert!(Round::default().is_empty());
+    }
+
+    /// Gapless hand-overs go through `upcoming` and `heard`: they start a new
+    /// round when one is over, as `next` does (BS32).
+    #[test]
+    fn a_hand_over_past_the_end_of_a_round_starts_the_next_one() {
+        let mut playlist = list(3);
+        playlist.set_current(0);
+        let hand_over = |playlist: &mut Playlist| {
+            let index = playlist
+                .upcoming(Repeat::All, true, &mut |_| 0)
+                .expect("repeat all never ends");
+            playlist.heard(index, true);
+            index
+        };
+        hand_over(&mut playlist);
+        hand_over(&mut playlist);
+        let second: Vec<usize> = (0..3).map(|_| hand_over(&mut playlist)).collect();
+        assert_eq!(
+            playlist.round().played.len(),
+            3,
+            "the new round filled up again"
+        );
+        let mut sorted = second.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, [0, 1, 2], "each once in the round: {second:?}");
+    }
+
+    #[test]
+    fn the_history_never_outgrows_the_list() {
+        let mut playlist = list(3);
+        for _ in 0..20 {
+            playlist.next(Advance::User, Repeat::All, false, &mut |_| 0);
+        }
+        assert_eq!(playlist.round().history.len(), 3);
+        playlist.restore_round(&Round {
+            history: vec![0, 1, 2, 0, 1, 2, 0],
+            ..Round::default()
+        });
+        assert_eq!(playlist.round().history, [1, 2, 0], "the newest stay");
+    }
+
+    #[test]
+    fn a_file_url_names_a_local_file_or_a_share() {
+        assert_eq!(
+            file_url_path("/C:/Music/a%20b.mp3", true),
+            "C:/Music/a b.mp3"
+        );
+        assert_eq!(file_url_path("localhost/home/a.mp3", false), "/home/a.mp3");
+        assert_eq!(file_url_path("LocalHost/C:/a.mp3", true), "C:/a.mp3");
+        assert_eq!(file_url_path("C:/a.mp3", true), "C:/a.mp3");
+        assert_eq!(
+            file_url_path("nas.example.com/music/a.mp3", true),
+            r"\\nas.example.com\music\a.mp3"
+        );
+        assert_eq!(
+            file_url_path("nas.example.com/music/a.mp3", false),
+            "//nas.example.com/music/a.mp3"
+        );
     }
 
     #[test]
@@ -1286,5 +1413,20 @@ mod tests {
         assert_eq!(playlist.entries[1].meta.track, Some(7));
         assert!(!playlist.set_track_number(id, 7), "already there");
         assert!(!playlist.set_track_number(9_999, 3), "not in the playlist");
+    }
+
+    #[test]
+    fn tracks_go_into_the_queue_in_the_order_named_and_leave_it_by_name() {
+        let mut playlist = list(4);
+        let id = |playlist: &Playlist, i: usize| playlist.entries[i].id;
+        let (a, b, c) = (id(&playlist, 2), id(&playlist, 0), id(&playlist, 3));
+        playlist.set_queued(&[a, b], true);
+        playlist.set_queued(&[c, a], true);
+        assert_eq!(playlist.queue_number(a), Some(1), "queued already");
+        assert_eq!(playlist.queue_number(b), Some(2));
+        assert_eq!(playlist.queue_number(c), Some(3));
+        playlist.set_queued(&[b, id(&playlist, 1)], false);
+        assert_eq!(playlist.queue_number(b), None);
+        assert_eq!(playlist.queue_number(c), Some(2));
     }
 }

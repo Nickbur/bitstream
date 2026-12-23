@@ -131,6 +131,49 @@ pub fn snap_shown(window: Rect, margins: Margins, areas: &[Rect], distance: f64)
     window.moved(snapped.left - shown.left, snapped.top - shown.top)
 }
 
+/// How far a window moves so that it lies inside the work area `work`. One
+/// larger than the area keeps its top left corner in sight, where the title
+/// strip starts.
+pub fn shift_inside(window: Rect, work: Rect) -> (f64, f64) {
+    let along = |start: f64, end: f64, low: f64, high: f64| (high - end).min(0.).max(low - start);
+    (
+        along(window.left, window.right, work.left, work.right),
+        along(window.top, window.bottom, work.top, work.bottom),
+    )
+}
+
+/// Where a window dragged to `window` with the pointer at `pointer` goes on
+/// macOS, where the menu bar covers the top of a screen: its top edge stops at
+/// the bottom of the menu bar on the pointer's screen, as in a system drag,
+/// unless another screen sits above that part of it, where the drag carries
+/// the window on. `screens` are each screen's whole rectangle and its work
+/// area.
+#[cfg_attr(
+    all(not(target_os = "macos"), not(test)),
+    expect(
+        dead_code,
+        reason = "macOS only: AppKit's rule for title bars is lifted while the player drags itself"
+    )
+)]
+pub fn below_menu_bar(window: Rect, pointer: (f64, f64), screens: &[(Rect, Rect)]) -> Rect {
+    let (x, y) = pointer;
+    let Some((full, work)) = screens.iter().find(|(full, _)| {
+        (full.left..full.right).contains(&x) && (full.top..full.bottom).contains(&y)
+    }) else {
+        return window;
+    };
+    // The span where the window can rise past this screen's top.
+    let (left, right) = (window.left.max(full.left), window.right.min(full.right));
+    // Screens meet on whole points: one above ends where this one starts.
+    let above = screens.iter().any(|(other, _)| {
+        (other.bottom - full.top).abs() < 1. && other.left < right && other.right > left
+    });
+    if above || window.top >= work.top {
+        return window;
+    }
+    window.moved(0., work.top - window.top)
+}
+
 /// The side of its screen the taskbar takes: where the work area stops
 /// short of the screen. A hidden or missing taskbar counts as the bottom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +247,21 @@ mod tests {
         right: 1920.,
         bottom: 1040.,
     };
+
+    #[test]
+    fn a_window_past_the_work_area_is_moved_just_inside() {
+        let work = Rect::new(0., 0., 1920., 1040.);
+        let at = |left, top| shift_inside(Rect::new(left, top, 1080., 780.), work);
+        assert_eq!(at(600., 100.), (0., 0.), "inside, it stays");
+        assert_eq!(at(1000., 400.), (-160., -140.), "past the far edges");
+        assert_eq!(at(-30., -10.), (30., 10.), "past the near ones");
+        let large = Rect::new(100., 100., 2000., 1200.);
+        assert_eq!(
+            shift_inside(large, work),
+            (-100., -100.),
+            "its corner shows"
+        );
+    }
 
     #[test]
     fn an_edge_near_the_screen_edge_lies_on_it() {
@@ -285,6 +343,50 @@ mod tests {
         // Its left edge does line up with a window crossing into it.
         let crossing = Rect::new(1922., 1100., 450., 186.);
         assert_eq!(snap(crossing, &[SCREEN, second], SNAP_DISTANCE).left, 1920.);
+    }
+
+    /// A Mac's built-in screen: a 40-point menu bar on top, the Dock below.
+    fn macbook() -> (Rect, Rect) {
+        (
+            Rect::new(0., 0., 2056., 1329.),
+            Rect::new(0., 40., 2056., 1233.),
+        )
+    }
+
+    #[test]
+    fn a_dragged_window_stops_under_the_menu_bar_with_no_screen_above() {
+        let window = Rect::new(300., 20., 450., 426.);
+        assert_eq!(
+            below_menu_bar(window, (400., 30.), &[macbook()]),
+            Rect::new(300., 40., 450., 426.)
+        );
+        // Grabbed by its strip, it reaches past the screen's top as far as
+        // the pointer is below its own top.
+        let past = Rect::new(300., -8., 450., 426.);
+        assert_eq!(below_menu_bar(past, (400., 0.), &[macbook()]).top, 40.);
+        let lower = Rect::new(300., 41., 450., 426.);
+        assert_eq!(below_menu_bar(lower, (400., 50.), &[macbook()]), lower);
+        assert_eq!(
+            below_menu_bar(window, (3000., 30.), &[macbook()]),
+            window,
+            "no screen under the pointer"
+        );
+    }
+
+    #[test]
+    fn a_dragged_window_crosses_the_menu_bar_onto_a_screen_above() {
+        // A wide screen above the Mac's, from x -565 to 1995, with no menu
+        // bar of its own.
+        let upper = Rect::new(-565., -1080., 2560., 1080.);
+        let screens = [macbook(), (upper, upper)];
+        let window = Rect::new(300., 20., 450., 426.);
+        assert_eq!(below_menu_bar(window, (400., 30.), &screens), window);
+        // Nothing is above the upper screen: its own top stops the window.
+        let high = Rect::new(300., -1090., 450., 426.);
+        assert_eq!(below_menu_bar(high, (400., -1080.), &screens).top, -1080.);
+        // Past the upper screen's right end the menu bar stops it again.
+        let aside = Rect::new(2000., 20., 450., 426.);
+        assert_eq!(below_menu_bar(aside, (2030., 30.), &screens).top, 40.);
     }
 
     #[test]

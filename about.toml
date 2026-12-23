@@ -36,3 +36,6 @@ targets = [
 # Build- and dev-only dependencies are not shipped in the binary.
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
+
+# Bitstream's own crates (crates/, never published) are no third party.
+private = { ignore = true }
