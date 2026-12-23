@@ -478,6 +478,9 @@ pub struct Player {
     pub(crate) row_pointer: Option<playlist_view::RowPointer>,
     /// Whether the system asks for reduced motion (passport, "Motion").
     pub(crate) reduce_motion: bool,
+    /// Reads that setting from the system; a test puts its own here, so the
+    /// machine it runs on doesn't decide whether the title moves.
+    pub(crate) read_reduce_motion: fn() -> bool,
     /// When the window opened: the paused clock blinks on this beat.
     pub(crate) epoch: Instant,
     /// Previous or Next was pressed: the play state icon shows it for a

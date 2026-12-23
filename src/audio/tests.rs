@@ -761,12 +761,19 @@ fn a_file_plays_to_its_end_or_fails_with_a_reason() {
     }
 }
 
-/// Events until `done` says so, or five seconds.
+/// Events until `done` says so, or five seconds. `NoOutput` is left out: a
+/// machine without an output device (a build server) gets it once a track
+/// should play, and the tests run on both kinds of machine.
 fn wait_for(engine: &Engine, done: impl Fn(&[Event], &Engine) -> bool) -> Vec<Event> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut events = Vec::new();
     while Instant::now() < deadline {
-        events.extend(engine.events());
+        events.extend(
+            engine
+                .events()
+                .into_iter()
+                .filter(|event| *event != Event::NoOutput),
+        );
         if done(&events, engine) {
             break;
         }

@@ -137,7 +137,13 @@ impl Window {
         // The guide for AI agents goes into the test's folder, never the
         // real home.
         let home = folder.0.join("home");
-        player.update(&mut cx, |player, _| player.home = Some(home));
+        // The system's Reduce motion is on for some machines the tests run on;
+        // a window under test moves unless a test turns motion down itself.
+        player.update(&mut cx, |player, _| {
+            player.home = Some(home);
+            player.read_reduce_motion = || false;
+            player.reduce_motion = false;
+        });
         let mut window = Window {
             player,
             cx,
@@ -1865,6 +1871,7 @@ fn a_cut_title_line_still_says_what_is_happening() {
     assert_eq!(pointer_at(&mut window), "PointingHand", "File info");
 
     window.update(|player, _, cx| {
+        player.read_reduce_motion = || true;
         player.reduce_motion = true;
         cx.notify();
     });
@@ -4444,19 +4451,23 @@ fn always_in_use(_: &std::path::Path, _: &crate::tags::Edit) -> Result<(), crate
 fn a_waiting_edit_backs_off_and_is_given_up() {
     let mut window = Window::open("tags-give-up", Window::silent());
     let path = tagged("tags-give-up.flac", "Before", "Kalyna Drift");
+    let asked = std::time::Instant::now();
     window.update(|player, _, cx| {
         player.write_tags = always_in_use;
         player.queue_tags(vec![(1, path.clone(), title_edit("After"))]);
         player.retry_pending_tags(cx);
     });
-    for _ in 0..10 {
+    // Measured from the request, not from the clock after the waits: a slow
+    // machine spends part of the pause drawing.
+    let mut next_try = None;
+    for _ in 0..100 {
         window.wait(20);
+        next_try = window.read(|player| player.pending_tags.first().and_then(|one| one.not_before));
+        if next_try.is_some() {
+            break;
+        }
     }
-    let pause = window.read(|player| {
-        let waiting = &player.pending_tags[0];
-        waiting.not_before.map(|at| at - std::time::Instant::now())
-    });
-    assert!(pause.is_some_and(|pause| pause > Duration::from_millis(500)));
+    assert!(next_try.is_some_and(|at| at - asked >= Duration::from_secs(1)));
     for _ in 0..20 {
         window.update(|player, _, cx| {
             player.tags_retry_at = None;

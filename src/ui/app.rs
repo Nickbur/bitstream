@@ -443,6 +443,7 @@ impl Player {
             row_pointer: None,
             title_hold: None,
             reduce_motion: platform::reduce_motion(),
+            read_reduce_motion: platform::reduce_motion,
             epoch: Instant::now(),
             skip_shown: None,
             live_kbps: None,
@@ -485,7 +486,7 @@ impl Player {
             cx.notify();
         }
         if check_motion {
-            let reduce = platform::reduce_motion();
+            let reduce = (self.read_reduce_motion)();
             if reduce != self.reduce_motion {
                 self.reduce_motion = reduce;
                 cx.notify();
