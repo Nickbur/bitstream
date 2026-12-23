@@ -12,11 +12,16 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 const FILE: &str = "SKILL.md";
+const TEMP: &str = "SKILL.md.tmp";
 
 /// The guide's text: the standard's frontmatter, then `body` with
-/// `{program}` as the console program's full path.
+/// `{program}` as the console program's full path. The description is a
+/// quoted string: unquoted, a ": " inside it is not valid YAML, and an agent
+/// that reads the frontmatter strictly skips the skill.
 pub fn text(app: &App, version: &str, program: &Path, description: &str, body: &str) -> String {
     let program = program.to_string_lossy();
+    // A JSON string is a valid YAML double-quoted string.
+    let description = serde_json::to_string(description).expect("a string serializes");
     format!(
         "---\nname: {}\ndescription: {description}\nmetadata:\n  written-by: {}\n  version: \"{version}\"\n---\n\n{}",
         app.program,
@@ -58,14 +63,34 @@ pub fn write(app: &App, text: &str, home: &Path) -> io::Result<Done> {
             done.left.push(folder);
             continue;
         }
-        std::fs::create_dir_all(&folder)?;
-        // Through a temporary file, so an agent never reads half a guide.
-        let temp = folder.join(format!("{FILE}.tmp"));
-        std::fs::write(&temp, text)?;
-        std::fs::rename(&temp, folder.join(FILE))?;
+        put(&folder, text)?;
         done.changed.push(folder);
     }
     Ok(done)
+}
+
+/// Write the guide again where the app's own says something else, such as
+/// the path of a program that has moved since. A guide that was deleted
+/// stays deleted.
+pub fn refresh(app: &App, text: &str, home: &Path) -> io::Result<Done> {
+    let mut done = Done::default();
+    for folder in folders(app, home) {
+        let stale = std::fs::read_to_string(folder.join(FILE))
+            .is_ok_and(|there| there != text && is_ours(app, &there));
+        if stale {
+            put(&folder, text)?;
+            done.changed.push(folder);
+        }
+    }
+    Ok(done)
+}
+
+fn put(folder: &Path, text: &str) -> io::Result<()> {
+    std::fs::create_dir_all(folder)?;
+    // Through a temporary file, so an agent never reads half a guide.
+    let temp = folder.join(TEMP);
+    std::fs::write(&temp, text)?;
+    std::fs::rename(&temp, folder.join(FILE))
 }
 
 /// Take the guide away from every folder it is in.
@@ -89,14 +114,19 @@ pub fn remove(app: &App, home: &Path) -> io::Result<Done> {
 
 fn is_ours_or_free(app: &App, folder: &Path) -> bool {
     match std::fs::read_to_string(folder.join(FILE)) {
-        Ok(text) => text.contains(&format!("written-by: {}\n", app.id)),
+        Ok(text) => is_ours(app, &text),
+        // A temporary file alone is what a write cut short left behind.
         Err(_) => {
             !folder.exists()
-                || folder
-                    .read_dir()
-                    .is_ok_and(|mut entries| entries.next().is_none())
+                || folder.read_dir().is_ok_and(|mut entries| {
+                    entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() == TEMP))
+                })
         }
     }
+}
+
+fn is_ours(app: &App, text: &str) -> bool {
+    text.contains(&format!("written-by: {}\n", app.id))
 }
 
 #[cfg(test)]
@@ -124,10 +154,12 @@ mod tests {
             &APP,
             "1.2.0",
             Path::new("C:/Programs/Kobza/kobza-do.exe"),
-            "Controls the Kobza player.",
+            "Controls the Kobza player: what plays, \"next\".",
             "Run \"{program}\" help.",
         );
-        assert!(text.starts_with("---\nname: kobza\ndescription: Controls the Kobza player.\n"));
+        assert!(text.starts_with(
+            "---\nname: kobza\ndescription: \"Controls the Kobza player: what plays, \\\"next\\\".\"\n"
+        ));
         assert!(text.contains("  written-by: net.burakov.Kobza\n  version: \"1.2.0\"\n---\n"));
         assert!(text.ends_with("Run \"C:/Programs/Kobza/kobza-do.exe\" help."));
     }
@@ -167,6 +199,35 @@ mod tests {
             std::fs::read_to_string(theirs.join(FILE)).expect("still there"),
             "---\nname: kobza\n---\nMy own notes."
         );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_folder_with_only_a_cut_writes_leftover_is_ours_to_write() {
+        let home = home("leftover");
+        let folder = home.join(".agents/skills/kobza");
+        std::fs::create_dir_all(&folder).expect("a folder");
+        std::fs::write(folder.join(TEMP), "half").expect("a file");
+        let written = write(&APP, "written-by: net.burakov.Kobza\n", &home).expect("written");
+        assert_eq!(written.changed, std::slice::from_ref(&folder));
+        assert!(folder.join(FILE).exists() && !folder.join(TEMP).exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn only_a_guide_of_ours_that_is_there_is_refreshed() {
+        let home = home("refresh");
+        let guide = home.join(".agents/skills/kobza/SKILL.md");
+        let old = "written-by: net.burakov.Kobza\nold path";
+        let new = "written-by: net.burakov.Kobza\nnew path";
+        assert_eq!(refresh(&APP, new, &home).expect("fine"), Done::default());
+        assert!(!guide.exists());
+        write(&APP, old, &home).expect("written");
+        assert_eq!(refresh(&APP, new, &home).expect("fine").changed.len(), 1);
+        assert_eq!(std::fs::read_to_string(&guide).expect("there"), new);
+        assert_eq!(refresh(&APP, new, &home).expect("fine"), Done::default());
+        std::fs::write(&guide, "the user's own").expect("a file");
+        assert_eq!(refresh(&APP, new, &home).expect("fine"), Done::default());
         let _ = std::fs::remove_dir_all(&home);
     }
 

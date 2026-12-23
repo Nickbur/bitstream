@@ -4,13 +4,15 @@
 //!
 //! The window turns the list into text when it changes and writes it off its
 //! thread; a missing or broken file means an empty playlist, never a player
-//! that doesn't start.
+//! that doesn't start. A broken one is kept aside.
 
 use super::{Entry, Location, Round, Span};
 use crate::media::TrackMeta;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
@@ -56,57 +58,77 @@ pub fn to_json(entries: &[Entry], round: &Round) -> Result<String> {
     serde_json::to_string(&saved).context("serialize the playlist")
 }
 
-/// Write the text through a temporary file, so a crash mid-write leaves the
-/// previous playlist whole.
-pub fn write(path: &Path, json: &str) -> Result<()> {
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, json).with_context(|| format!("cannot write {}", temp.display()))?;
-    std::fs::rename(&temp, path).with_context(|| format!("cannot replace {}", path.display()))
+/// Writes the playlist's file from any thread, one write at a time and never
+/// an older list over a newer one.
+#[derive(Clone, Default)]
+pub struct Writer(Arc<Order>);
+
+#[derive(Default)]
+struct Order {
+    /// The number of the newest list handed out to be written.
+    taken: AtomicU64,
+    /// The number of the newest list on the disk; held while writing.
+    written: Mutex<u64>,
+}
+
+impl Writer {
+    /// The number of a list about to be written, taken as it is turned into
+    /// text.
+    pub fn number(&self) -> u64 {
+        self.0.taken.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn write(&self, number: u64, path: &Path, json: &str) -> Result<()> {
+        let mut written = self
+            .0
+            .written
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if number > *written {
+            crate::config::write_atomic(path, json)?;
+            *written = number;
+        }
+        Ok(())
+    }
+
+    /// Whether the newest list is not on the disk. Waits for a write that is
+    /// under way.
+    pub fn behind(&self) -> bool {
+        let written = self
+            .0
+            .written
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *written < self.0.taken.load(Ordering::Relaxed)
+    }
 }
 
 /// The saved playlist and its shuffle round, or none when there is no file
 /// yet or it can't be read.
 pub fn load_with_round(path: &Path) -> (Vec<Entry>, Round) {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Default::default(),
-        Err(e) => {
-            log::warn!(
-                "cannot read {}: {e}; starting with an empty playlist",
-                path.display()
-            );
-            return Default::default();
-        }
+    let Some(saved) = crate::config::read_data(path, |text| serde_json::from_str::<Saved>(text))
+    else {
+        return Default::default();
     };
-    match serde_json::from_str::<Saved>(&text) {
-        Ok(saved) => (
-            saved
-                .entries
-                .into_iter()
-                .map(|saved| {
-                    let mut entry = Entry::new(saved.location, saved.meta);
-                    entry.span = saved.span;
-                    entry.sheet = saved.sheet;
-                    entry.song = saved.song;
-                    entry.unread = saved.unread;
-                    entry
-                })
-                .collect(),
-            saved.round,
-        ),
-        Err(e) => {
-            log::warn!(
-                "cannot parse {}: {e}; starting with an empty playlist",
-                path.display()
-            );
-            Default::default()
-        }
-    }
+    let entries = saved
+        .entries
+        .into_iter()
+        .map(|saved| {
+            let mut entry = Entry::new(saved.location, saved.meta);
+            entry.span = saved.span;
+            entry.sheet = saved.sheet;
+            entry.song = saved.song;
+            entry.unread = saved.unread;
+            entry
+        })
+        .collect();
+    (entries, saved.round)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::write_atomic as write;
     use crate::media::{About, Format};
     use std::path::PathBuf;
 
@@ -198,8 +220,33 @@ mod tests {
         let path = temp_file("broken");
         std::fs::write(&path, "{ entries: [").unwrap();
         let back = load_with_round(&path).0;
-        let _ = std::fs::remove_file(&path);
+        let aside = path.with_extension("json.damaged");
         assert!(back.is_empty());
+        // The next save doesn't destroy the list that couldn't be read.
+        write(&path, &to_json(&[], &Round::default()).unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "{ entries: [");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(aside);
+    }
+
+    #[test]
+    fn a_failed_write_stays_behind_and_an_older_list_never_wins() {
+        let path = temp_file("writer");
+        let temp = temp_file("writer").with_extension("json.tmp");
+        std::fs::create_dir_all(&temp).unwrap();
+        let writer = Writer::default();
+        assert!(!writer.behind());
+        let old = writer.number();
+        assert!(writer.write(old, &path, "old").is_err());
+        assert!(writer.behind(), "Quit has to write it");
+        std::fs::remove_dir(&temp).unwrap();
+        let new = writer.number();
+        writer.write(new, &path, "new").unwrap();
+        assert!(!writer.behind());
+        // A background write that runs late.
+        writer.write(old, &path, "old").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -79,7 +79,16 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Launch {
             Some(REGISTER_SKILL_ARG) => launch.register_skill = true,
             Some(REMOVE_SKILL_ARG) => launch.remove_skill = true,
             Some(switch) if switch.starts_with("--") => {}
-            _ => launch.open.files.push(PathBuf::from(arg)),
+            // Against this process's folder: the running copy that gets the
+            // request, and the saved playlist, know nothing about it. Only
+            // an empty word has no absolute form.
+            _ => {
+                let path = PathBuf::from(arg);
+                launch
+                    .open
+                    .files
+                    .push(std::path::absolute(&path).unwrap_or(path));
+            }
         }
     }
     launch
@@ -113,6 +122,29 @@ pub fn send(dir: &Path, open: &Open) -> Result<()> {
     std::fs::write(&temp, text).with_context(|| format!("cannot write {}", temp.display()))?;
     std::fs::rename(&temp, dir.join(&name))
         .with_context(|| format!("cannot hand the files over in {}", dir.display()))
+}
+
+/// Remove the requests written before `started`: left from a run that ended
+/// before it took them. One written since is a process Explorer started
+/// beside this one, and it stays for the main loop to take.
+pub fn drop_stale(dir: &Path, started: SystemTime) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let started = started
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    for path in read.filter_map(|entry| entry.ok().map(|entry| entry.path())) {
+        let written = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| name.ends_with(REQUEST_SUFFIX))
+            .and_then(|name| name.split('-').next())
+            .and_then(|nanos| nanos.parse::<u128>().ok());
+        if written.is_some_and(|written| written < started) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// Every request waiting in `dir`, oldest first; each is taken once. A file
@@ -191,6 +223,10 @@ mod tests {
         parse_args(words.iter().map(OsString::from))
     }
 
+    fn absolute(path: &str) -> PathBuf {
+        std::path::absolute(path).unwrap()
+    }
+
     struct TempDir(PathBuf);
 
     impl TempDir {
@@ -214,8 +250,8 @@ mod tests {
         assert_eq!(
             launch.open.files,
             [
-                PathBuf::from(r"D:\Music\Okean Elzy\Obijmy.flac"),
-                PathBuf::from("D:/Music/Gloria")
+                absolute(r"D:\Music\Okean Elzy\Obijmy.flac"),
+                absolute("D:/Music/Gloria")
             ]
         );
         assert!(launch.open.play);
@@ -223,9 +259,19 @@ mod tests {
     }
 
     #[test]
+    fn a_relative_path_is_taken_from_the_launching_folder() {
+        let file = &args(&["Music/song.mp3"]).open.files[0];
+        assert!(file.is_absolute());
+        assert_eq!(
+            *file,
+            std::env::current_dir().unwrap().join("Music/song.mp3")
+        );
+    }
+
+    #[test]
     fn switches_are_told_apart_from_files() {
         let launch = args(&["--add", "a.mp3", "--minimized", "--future-switch"]);
-        assert_eq!(launch.open.files, [PathBuf::from("a.mp3")]);
+        assert_eq!(launch.open.files, [absolute("a.mp3")]);
         assert!(!launch.open.play, "Add to Bitstream only adds");
         assert!(launch.minimized);
         assert!(args(&["--quit"]).quit);
@@ -253,6 +299,29 @@ mod tests {
         std::fs::write(dir.0.join("settings.json"), "{}").unwrap();
         assert_eq!(take(&dir.0), [first, second]);
         assert!(take(&dir.0).is_empty(), "taken once");
+        assert!(dir.0.join("settings.json").exists(), "other files stay");
+    }
+
+    /// A start drops what an earlier run left, not what the processes
+    /// Explorer started beside it have written since.
+    #[test]
+    fn a_start_drops_only_the_requests_from_before_it() {
+        let dir = TempDir::new("stale");
+        let old = Open {
+            files: vec![PathBuf::from("D:/Music/old.mp3")],
+            play: true,
+        };
+        let new = Open {
+            files: vec![PathBuf::from("D:/Music/new.mp3")],
+            play: true,
+        };
+        send(&dir.0, &old).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let started = SystemTime::now();
+        send(&dir.0, &new).unwrap();
+        std::fs::write(dir.0.join("settings.json"), "{}").unwrap();
+        drop_stale(&dir.0, started);
+        assert_eq!(take(&dir.0), [new]);
         assert!(dir.0.join("settings.json").exists(), "other files stay");
     }
 

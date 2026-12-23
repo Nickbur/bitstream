@@ -47,12 +47,14 @@ jobs:
             - uses: actions/checkout@v7
 
             - name: The tag matches Cargo.toml
+              id: tag
               run: |
                   version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
                   if [ "v$version" != "$GITHUB_REF_NAME" ]; then
                       echo "FAIL: tag $GITHUB_REF_NAME, Cargo.toml $version"
                       exit 1
                   fi
+                  echo "version=$version" >> "$GITHUB_OUTPUT"
 
             - uses: actions/download-artifact@v8
               with:
@@ -122,6 +124,9 @@ jobs:
                   project-slug: bitstream
                   signing-policy-slug: release-signing
                   artifact-configuration-slug: executable
+                  # The product version of every signed file has to match it.
+                  parameters: |
+                      version: "${{ steps.tag.outputs.version }}"
                   github-artifact-id: ${{ steps.unsigned-exe.outputs.artifact-id }}
                   wait-for-completion: true
                   wait-for-completion-timeout-in-seconds: 3600
@@ -157,6 +162,9 @@ jobs:
                   project-slug: bitstream
                   signing-policy-slug: release-signing
                   artifact-configuration-slug: installer
+                  # The product version of every signed file has to match it.
+                  parameters: |
+                      version: "${{ steps.tag.outputs.version }}"
                   github-artifact-id: ${{ steps.unsigned-setup.outputs.artifact-id }}
                   wait-for-completion: true
                   wait-for-completion-timeout-in-seconds: 3600
@@ -320,7 +328,8 @@ jobs:
             - name: Manifests and checksums
               run: node scripts/release.mjs dist "${GITHUB_REF_NAME#v}"
 
-            # SignPath Foundation asks every release it signed to say so.
+            # SignPath Foundation asks every release it signed to say so and to link
+            # the code signing policy (the README section of that name).
             - name: Draft the GitHub release
               env:
                   GH_TOKEN: ${{ github.token }}
@@ -329,7 +338,7 @@ jobs:
                   version="${GITHUB_REF_NAME#v}"
                   notes="What changed: https://burakov.net/projects/bitstream/changelog/. Check a download against SHA256SUMS.txt."
                   if [ "$SIGNED" = "true" ]; then
-                      notes="$notes"$'\n\n'"Free code signing provided by SignPath.io, certificate by SignPath Foundation."
+                      notes="$notes"$'\n\n'"Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org). [Code signing policy](https://github.com/$GITHUB_REPOSITORY#code-signing-policy)."
                   fi
                   gh release create "$GITHUB_REF_NAME" --draft \
                       --title "Bitstream $version" \

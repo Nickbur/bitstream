@@ -755,10 +755,15 @@ fn settings_are_told_and_set_by_name() {
             "{line}"
         );
     }
-    assert_eq!(
-        done(&mut window, "set default-player")["opened"],
-        "the system's page for the default player"
-    );
+    // A Mac has no page to open, so it says where the choice is made.
+    if cfg!(windows) {
+        assert_eq!(
+            done(&mut window, "set default-player")["opened"],
+            "the system's page for the default player"
+        );
+    } else {
+        assert!(failed(&mut window, "set default-player").contains("Change All"));
+    }
     assert_eq!(
         done(&mut window, "set hotkeys default")["hotkeys"],
         Value::Null
@@ -1262,4 +1267,310 @@ fn everything_a_person_can_do_has_a_command() {
     for example in examples {
         assert!(commands::read(&words(example)).is_ok(), "{example}");
     }
+}
+
+/// What stands in for the Recycle Bin when the file has to be gone from its
+/// place: it is moved beside it.
+fn move_aside(files: &[PathBuf]) -> anyhow::Result<()> {
+    for file in files {
+        std::fs::rename(file, file.with_extension("binned"))?;
+    }
+    Ok(())
+}
+
+fn full_bin(_: &[PathBuf]) -> anyhow::Result<()> {
+    anyhow::bail!("the bin is full")
+}
+
+#[test]
+fn a_cover_never_writes_over_what_is_there() {
+    let mut window = Window::open("caller-cover-over", Window::silent());
+    let folder = Folder::new("caller-cover-over-files");
+    let path = folder.0.join("Obijmy.flac");
+    let covered = with_cover("caller-cover-over.flac", Some(&png_bytes(32, 32, 9)));
+    std::fs::copy(covered, &path).expect("a copy");
+    window.add(vec![path], false);
+    let taken = folder.0.join("Other.mp3");
+    std::fs::write(&taken, b"a song").expect("a file");
+    let ask = format!("tags 1 --cover {}", taken.display());
+
+    window.update(|player, _, _| player.to_bin = full_bin);
+    let kept = done(&mut window, &ask);
+    assert!(
+        kept["tracks"][0]["cover-not-saved"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("couldn't go to the Recycle Bin"),
+        "{kept}"
+    );
+    assert_eq!(std::fs::read(&taken).expect("the file"), b"a song");
+
+    window.update(|player, _, _| player.to_bin = move_aside);
+    let saved = done(&mut window, &ask);
+    assert_eq!(saved["tracks"][0]["old-file"], "in the Recycle Bin");
+    assert_eq!(
+        std::fs::read(taken.with_extension("binned")).expect("the old file"),
+        b"a song"
+    );
+    assert!(
+        std::fs::read(&taken)
+            .expect("the cover")
+            .starts_with(&[0xFF, 0xD8])
+    );
+
+    // A folder would go to the bin with all that is in it.
+    let told = done(
+        &mut window,
+        &format!("tags 1 --cover {}", folder.0.display()),
+    );
+    assert!(
+        told["tracks"][0]["cover-not-saved"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with("is a folder. Name a file.")
+    );
+    assert!(taken.exists());
+}
+
+#[test]
+fn a_cover_file_too_large_is_refused() {
+    let mut window = Window::open("caller-cover-large", Window::silent());
+    let folder = Folder::new("caller-cover-large-files");
+    let path = folder.0.join("Obijmy.flac");
+    std::fs::copy(tagged("caller-large.flac", "Obijmy", "Kalyna Drift"), &path).expect("a copy");
+    window.add(vec![path], false);
+    let huge = folder.0.join("huge.jpg");
+    std::fs::File::create(&huge)
+        .and_then(|file| file.set_len(51 * 1024 * 1024))
+        .expect("a large file");
+    assert_eq!(
+        failed(
+            &mut window,
+            &format!("set-tags 1 --cover {}", huge.display())
+        ),
+        "can't use this picture: it is larger than 50 MB"
+    );
+}
+
+/// One look of the main loop as of `now`, with no background work run after
+/// the closure.
+fn serve_once(
+    window: &mut Window,
+    callers: &mut Callers,
+    now: Instant,
+    calls: Vec<Call<commands::Command>>,
+) {
+    window.update(|player, window, cx| {
+        callers.serve_at(now, calls, player, window, cx);
+    });
+}
+
+/// Look until `answers` has its answer.
+fn heard(
+    window: &mut Window,
+    callers: &mut Callers,
+    answers: &std::sync::mpsc::Receiver<Answer>,
+) -> Value {
+    for _ in 0..600 {
+        serve_once(window, callers, Instant::now(), Vec::new());
+        match answers.try_recv() {
+            Ok(Answer::Done(told)) => return told,
+            Ok(other) => panic!("{other:?}"),
+            Err(_) => window.wait(15),
+        }
+    }
+    panic!("no answer");
+}
+
+#[test]
+fn a_command_held_in_the_queue_still_waits_for_its_track() {
+    let mut window = Window::open("caller-queued", Window::silent());
+    window.add(three_tones(), false);
+    window.update(|player, _, _| player.loading = Some(crate::ui::from_outside::Loading::Resume));
+    let mut callers = Callers::default();
+    let came = Instant::now();
+    let (call, answers) = Call::new(command("play 2"));
+    serve_once(&mut window, &mut callers, came, vec![call]);
+    assert!(
+        answers.try_recv().is_err(),
+        "held while the last track loads"
+    );
+    let later = came + std::time::Duration::from_secs(6);
+    serve_once(&mut window, &mut callers, later, Vec::new());
+    assert!(answers.try_recv().is_err(), "begun, its track not open yet");
+    let told = heard(&mut window, &mut callers, &answers);
+    assert_eq!(told["state"], "playing");
+    assert_eq!(told["track"]["place"], 2);
+}
+
+#[test]
+fn adding_to_play_is_answered_once_the_first_track_opened_or_failed() {
+    let mut window = Window::open("caller-add-play", Window::silent());
+    let files = three_tones();
+    let line = |files: &[PathBuf]| {
+        let named: Vec<String> = files
+            .iter()
+            .map(|file| format!("\"{}\"", file.display()))
+            .collect();
+        format!("add {} --play", named.join(" "))
+    };
+    let told = done(&mut window, &line(&files));
+    assert_eq!(told["added"], 3);
+    assert_eq!(told["playing"]["state"], "playing", "{told}");
+
+    let folder = Folder::new("caller-add-play-broken");
+    let broken = folder.0.join("window-caller-add-broken.flac");
+    std::fs::write(&broken, b"no sound in here").expect("a file");
+    let told = done(&mut window, &line(&[broken]));
+    assert_eq!(told["added"], 1);
+    assert!(
+        told["playing"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("window-caller-add-broken")),
+        "{told}"
+    );
+}
+
+#[test]
+fn the_disk_is_asked_off_the_windows_thread() {
+    let mut window = Window::open("caller-off-thread", Window::silent());
+    window.update(|player, _, _| player.to_bin = record_bin);
+    window.add(three_tones(), false);
+    let folder = Folder::new("caller-off-thread-files");
+    let song = folder.0.join("Late.flac");
+    let list = folder.0.join("Late.m3u8");
+    let saved = folder.0.join("Saved.m3u8");
+    let source = tone("caller-off-thread.flac", "Late");
+
+    // Each file appears after the command was taken: only work that runs
+    // later, off this thread, finds it there.
+    let mut callers = Callers::default();
+    let mut begin = |window: &mut Window, line: String, then: &dyn Fn()| {
+        let (call, answers) = Call::new(command(&line));
+        window.update(|player, window, cx| {
+            callers.serve(vec![call], player, window, cx);
+            then();
+        });
+        heard(window, &mut callers, &answers)
+    };
+    let told = begin(&mut window, format!("add \"{}\"", song.display()), &|| {
+        std::fs::copy(&source, &song).expect("a copy");
+    });
+    assert_eq!(told["added"], 1);
+    let told = begin(
+        &mut window,
+        format!("open-list \"{}\"", list.display()),
+        &|| {
+            std::fs::write(&list, format!("{}\n", song.display())).expect("a list");
+        },
+    );
+    assert_eq!(told["tracks"], 1);
+    let told = begin(
+        &mut window,
+        format!("save-list \"{}\"", saved.display()),
+        &|| {
+            std::fs::write(&saved, "#EXTM3U\n").expect("a list");
+        },
+    );
+    assert_eq!(told["old-file"], "in the Recycle Bin");
+}
+
+#[test]
+fn numbers_that_count_from_nothing_are_refused_over_the_channel() {
+    let mut window = Window::open("caller-zero", Window::silent());
+    window.add(three_tones(), false);
+    for sent in [
+        commands::Command::Play(Some(commands::Track::Place(0))),
+        commands::Command::Select(commands::Selection::Tracks(vec![commands::Which::Places(
+            0, 2,
+        )])),
+        commands::Command::SetTags(commands::TagChange {
+            tracks: vec![commands::Which::All],
+            found: Some(0),
+            ..commands::TagChange::default()
+        }),
+    ] {
+        let (call, answers) = Call::new(sent.clone());
+        serve_once(
+            &mut window,
+            &mut Callers::default(),
+            Instant::now(),
+            vec![call],
+        );
+        assert!(
+            matches!(answers.try_recv(), Ok(Answer::Misunderstood(_))),
+            "{sent:?}"
+        );
+    }
+}
+
+#[test]
+fn quit_from_outside_leaves_typed_tags_alone() {
+    let mut window = Window::open("caller-quit-typed", Window::silent());
+    open_tags_for(
+        &mut window,
+        &[tagged("caller-quit.flac", "First Light", "Kalyna Drift")],
+    );
+    type_tag(&mut window, "Title", "Second Light");
+    for line in ["quit", "update install"] {
+        let (answer, wants) = tell_wanting(&mut window, line);
+        let Answer::Failed(why) = answer else {
+            panic!("{line}: {answer:?}");
+        };
+        assert!(why.contains("File info holds changes"), "{why}");
+        assert!(!wants.quit);
+    }
+    assert_eq!(tag_text(&mut window, "Title"), "Second Light");
+}
+
+#[test]
+fn exclusive_mode_is_refused_where_there_is_none() {
+    let mut window = Window::open("caller-exclusive", Window::silent());
+    if cfg!(windows) {
+        assert_eq!(
+            done(&mut window, "set exclusive-mode on")["exclusive-mode"],
+            "on"
+        );
+    } else {
+        assert_eq!(
+            failed(&mut window, "set exclusive-mode on"),
+            "Exclusive mode exists on Windows only."
+        );
+        assert!(!window.read(|player| player.settings.exclusive_mode));
+    }
+}
+
+/// A call that comes while the system holds the window (its menu open, on
+/// Windows its frame dragged) waits for the next look and is answered then,
+/// instead of being dropped with its caller left to time out. Calling from
+/// inside the window's own update makes the window unreachable the same way.
+#[test]
+fn a_call_that_finds_the_window_held_is_answered_at_the_next_look() {
+    let mut window = Window::open("caller-held", Window::silent());
+    let handle = window.cx.update(|window, _| window.window_handle());
+    let player = window.player.clone();
+    let (call, answers) = Call::new(command("volume 30"));
+    let mut callers = Callers::default();
+    let mut calls = vec![call];
+    let wants = window
+        .update(|_, _, cx| callers.serve_through(handle, &player, std::mem::take(&mut calls), cx));
+    assert_eq!(wants, Wants::default());
+    assert!(answers.try_recv().is_err(), "held: no answer yet");
+    callers.serve_through(handle, &player, Vec::new(), &mut window.cx);
+    window.settle();
+    assert!(
+        matches!(answers.try_recv(), Ok(Answer::Done(_))),
+        "answered at the next look"
+    );
+    assert!((window.read(|player| player.settings.volume) - 0.3).abs() < 1e-6);
+}
+
+/// The same for a command that brings the window up: the main loop tries
+/// again at its next look while the window can't be reached.
+#[test]
+fn bringing_up_a_held_window_says_so_and_works_once_it_is_free() {
+    let mut window = Window::open("show-held", Window::silent());
+    let handle = window.cx.update(|window, _| window.window_handle());
+    assert!(!window.update(|_, _, cx| crate::ui::platform::bring_up(handle, cx)));
+    assert!(crate::ui::platform::bring_up(handle, &mut window.cx));
 }

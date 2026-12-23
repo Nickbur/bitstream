@@ -13,15 +13,26 @@ use super::listfile::{self, Kind};
 use super::{Entry, Location};
 use crate::media::{self, TrackMeta};
 use crate::text;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 
 /// The extensions a CUE sheet's album file may have once converted.
 pub const CUE_AUDIO: [&str; 7] = ["flac", "ape", "wv", "wav", "tta", "m4a", "mp3"];
 
-/// Folders this deep below the one chosen are not entered: a guard against
-/// links that loop.
+/// Folders this deep below the one chosen are not entered.
 const MAX_DEPTH: usize = 32;
+
+/// Marks the temporary copy a tag write goes through (`crate::tags`).
+pub const TEMP_MARK: &str = ".bitstream-tags";
+
+/// A tag write's copy: while it is written, or left by a crash. It looks like
+/// audio by its extension and is no track of the user's.
+pub fn is_temp_copy(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with('.') && name.contains(TEMP_MARK))
+}
 
 /// The most tracks handed over in one portion, and the longest a portion is
 /// held back while the walk goes on.
@@ -77,6 +88,9 @@ enum Found {
 /// Tracks found, handed over in portions.
 struct Walk<'a> {
     found: Vec<Found>,
+    /// The folders walked for the path in hand, links resolved: a link back
+    /// up the tree would loop.
+    visited: HashSet<PathBuf>,
     emit: &'a mut dyn FnMut(Vec<Found>),
     last: std::time::Instant,
 }
@@ -112,10 +126,12 @@ pub fn walk(paths: Vec<PathBuf>, emit: &mut dyn FnMut(Vec<Entry>)) {
     };
     let mut walk = Walk {
         found: Vec::new(),
+        visited: HashSet::new(),
         emit: &mut deliver,
         last: std::time::Instant::now(),
     };
     for path in paths {
+        walk.visited.clear();
         find(&path, true, 0, &mut walk);
     }
     walk.flush();
@@ -140,8 +156,12 @@ pub fn expand(paths: Vec<PathBuf>) -> Vec<Entry> {
 }
 
 fn find(path: &Path, chosen: bool, depth: usize, found: &mut Walk) {
+    if is_temp_copy(path) && !path.is_dir() {
+        return;
+    }
     if path.is_dir() {
-        if depth < MAX_DEPTH {
+        let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if depth < MAX_DEPTH && found.visited.insert(real) {
             find_in_folder(path, depth, found);
         }
     } else if is_cue(path) {
@@ -170,7 +190,8 @@ fn find_in_folder(dir: &Path, depth: usize, found: &mut Walk) {
     let mut folders = Vec::new();
     for entry in read.flatten() {
         let path = entry.path();
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+        // Through links: a linked folder or a Windows junction is a folder.
+        if path.is_dir() {
             folders.push(path);
         } else {
             files.push(path);
@@ -185,20 +206,19 @@ fn find_in_folder(dir: &Path, depth: usize, found: &mut Walk) {
     files.sort_by(by_name);
     folders.sort_by(by_name);
 
-    let mut covered = Vec::new();
+    let mut covered = HashSet::new();
     for sheet in files.iter().filter(|path| is_cue(path)) {
         for track in cue_tracks(sheet) {
-            if let Found::Cue { audio, .. } = &track
-                && !covered.contains(audio)
-            {
-                covered.push(audio.clone());
+            // A file the sheet has no track for comes with the others below.
+            if let Found::Cue { audio, .. } = &track {
+                covered.insert(audio.clone());
+                found.push(track);
             }
-            found.push(track);
         }
     }
     for file in files
         .iter()
-        .filter(|path| is_audio(path) && !covered.contains(path))
+        .filter(|path| is_audio(path) && !is_temp_copy(path) && !covered.contains(*path))
     {
         found.push(Found::File {
             path: file.clone(),
@@ -211,7 +231,8 @@ fn find_in_folder(dir: &Path, depth: usize, found: &mut Walk) {
     }
 }
 
-/// One `Found::Cue` per file of the sheet that exists on the disk.
+/// One `Found::Cue` per file of the sheet that exists on the disk; a file
+/// with no track in the sheet is a plain `Found::File`.
 fn cue_tracks(sheet_path: &Path) -> Vec<Found> {
     let Ok(bytes) = std::fs::read(sheet_path) else {
         log::info!("cannot read {}", sheet_path.display());
@@ -226,6 +247,13 @@ fn cue_tracks(sheet_path: &Path) -> Vec<Found> {
     (0..sheet.files.len())
         .filter_map(|file| {
             let audio = cue::resolve(dir, &stem, &sheet.files[file].name, Path::exists)?;
+            if sheet.files[file].tracks.is_empty() {
+                return Some(Found::File {
+                    path: audio,
+                    title: None,
+                    duration: None,
+                });
+            }
             Some(Found::Cue {
                 audio,
                 sheet_path: sheet_path.to_path_buf(),
@@ -251,6 +279,9 @@ fn find_in_list(path: &Path, found: &mut Walk) {
                 title: item.title,
             }),
             Location::File(file) if is_cue(&file) => found.extend(cue_tracks(&file)),
+            // A folder is not a track: deleting its row from disk would take
+            // everything in it. A missing file stays a row.
+            Location::File(file) if file.is_dir() || is_temp_copy(&file) => {}
             Location::File(file) => found.push(Found::File {
                 path: file,
                 title: item.title,
@@ -413,6 +444,66 @@ mod tests {
         assert!(is_audio(Path::new("D:/a/song.mid")));
         assert!(!is_audio(Path::new("D:/a/commando.sid")), "not played");
         assert!(!is_audio(Path::new("D:/a/data.bin")), "too general a name");
+    }
+
+    /// The file names of what a walk of `path` finds.
+    fn found_names(path: PathBuf) -> Vec<String> {
+        let mut names = Vec::new();
+        walk(vec![path], &mut |portion| {
+            names.extend(portion.iter().map(|entry| entry.location.file_name()));
+        });
+        names
+    }
+
+    /// The copy a tag write goes through has the song's extension and is
+    /// left behind by a crash: no way of adding takes it.
+    #[test]
+    fn a_tag_writes_copy_is_never_added() {
+        let dir = TempDir::new("temp-copy");
+        dir.wav("song.wav", 0.1);
+        let copy = dir.wav(".song.bitstream-tags-7-0.wav", 0.1);
+        assert_eq!(found_names(dir.0.clone()), ["song.wav"]);
+        assert!(found_names(copy).is_empty());
+        let list = dir.0.join("list.m3u8");
+        std::fs::write(&list, ".song.bitstream-tags-7-0.wav\nsong.wav\n").unwrap();
+        assert_eq!(found_names(list), ["song.wav"]);
+    }
+
+    #[test]
+    fn a_sheet_file_with_no_track_plays_as_a_plain_file() {
+        let dir = TempDir::new("cue-no-track");
+        dir.wav("01.wav", 0.1);
+        dir.wav("02.wav", 0.1);
+        let sheet = dir.0.join("rip.cue");
+        std::fs::write(
+            &sheet,
+            "FILE \"01.wav\" WAVE\nTRACK 1 AUDIO\nINDEX 01 00:00:00\n\
+             FILE \"02.wav\" WAVE\n",
+        )
+        .unwrap();
+        assert_eq!(found_names(dir.0.clone()), ["01.wav", "02.wav"]);
+        assert_eq!(found_names(sheet), ["01.wav", "02.wav"]);
+    }
+
+    #[test]
+    fn a_playlist_line_naming_a_folder_is_not_a_row() {
+        let dir = TempDir::new("list-folder");
+        dir.wav("album/a.wav", 0.1);
+        let list = dir.0.join("list.m3u8");
+        std::fs::write(&list, "album\nalbum/a.wav\ngone.wav\n").unwrap();
+        assert_eq!(found_names(list), ["a.wav", "gone.wav"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_folders_are_walked_once_and_a_loop_ends() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new("links");
+        dir.wav("elsewhere/linked.wav", 0.1);
+        dir.wav("music/own.wav", 0.1);
+        symlink(dir.0.join("elsewhere"), dir.0.join("music/link")).unwrap();
+        symlink(dir.0.join("music"), dir.0.join("music/loop")).unwrap();
+        assert_eq!(found_names(dir.0.join("music")), ["own.wav", "linked.wav"]);
     }
 
     #[test]

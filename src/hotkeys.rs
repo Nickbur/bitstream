@@ -186,6 +186,19 @@ impl Bindings {
         *slot = hotkey;
     }
 
+    /// Forget combinations without Ctrl, Alt or Win: a settings file edited
+    /// by hand must not take a plain key from every app (spec 7).
+    pub fn drop_plain(&mut self) {
+        for action in Action::ALL {
+            if self
+                .get(action)
+                .is_some_and(|hotkey| !hotkey.mods.intersects(REQUIRED))
+            {
+                self.set(action, None);
+            }
+        }
+    }
+
     /// Every action with a combination.
     pub fn iter(&self) -> impl Iterator<Item = (Action, HotKey)> + '_ {
         Action::ALL

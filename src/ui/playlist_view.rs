@@ -12,6 +12,7 @@ use super::playlist_ops::{ButtonPress, DraggedRows, RowsLabel, button_press};
 use super::theme::{
     ACCENT, BODY, DANGER, DISPLAY, HOVER, LINE, MUTED, SELECTED, TEXT, hsla, tabular_numbers,
 };
+use super::widgets::probe;
 use super::{Adding, Bar, Drag, Player};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
@@ -23,11 +24,11 @@ use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+/// The height a question takes over the playlist.
+const QUESTION_ROOM: f32 = 120.;
 /// The list's text, and the bottom line's.
-const ROW_TEXT: f32 = 12.;
+pub(super) const ROW_TEXT: f32 = 12.;
 const SMALL_TEXT: f32 = 10.;
-/// A digit of the row numbers, in design units at `ROW_TEXT`.
-const DIGIT_WIDTH: f32 = 7.;
 /// The right side of a row the scrollbar may cover.
 const SCROLLBAR_ROOM: f32 = 14.;
 /// An add that takes less than this shows no progress, so a quick one
@@ -70,6 +71,14 @@ impl RowPointer {
 /// long that comes round after `gap` (the scrolling title's way, spec 3).
 fn marquee_offset(seconds: f32, speed: f32, width: f32, gap: f32) -> f32 {
     (seconds * speed).rem_euclid(width + gap)
+}
+
+/// The number the row-number column is measured on in a list `len` rows
+/// long: as many digits as its last row has, two at least, and the point.
+/// The digits are tabular, so any number of that many digits is as wide.
+fn widest_number(len: usize) -> String {
+    let digits = len.to_string().len().max(2);
+    format!("{}.", "0".repeat(digits))
 }
 
 /// The room a row leaves its name (spec 6): the row less its padding, the
@@ -207,8 +216,30 @@ impl Player {
                     .child(self.equalizer_section(false, cx)),
             );
         }
-        // Last, so the edge can be pulled even where the equalizer covers it.
-        section.child(self.playlist_edge(cx))
+        // After the rest, so the edge can be pulled even where the equalizer
+        // covers it.
+        section = section.child(self.playlist_edge(cx));
+        let Some(asked) = &self.question else {
+            return section;
+        };
+        let scale = self.scale();
+        asked.view.update(cx, |question, _| question.scale = scale);
+        // Over the rows and the buttons; under the equalizer too where there
+        // is room below it.
+        let top = if height - covered >= QUESTION_ROOM {
+            covered
+        } else {
+            0.
+        };
+        section.child(
+            div()
+                .absolute()
+                .top(self.u(top))
+                .left_0()
+                .w_full()
+                .h(self.u(height - top))
+                .child(asked.view.clone()),
+        )
     }
 
     /// The search or address field, or the preset name field of the
@@ -344,7 +375,12 @@ impl Player {
         let pointer = self.row_pointer;
         let mut animating = false;
         let current = self.playlist.current().map(|(index, _)| index);
-        let digits = self.playlist.len().to_string().len().max(2) as f32;
+        // Measured, not counted per digit: a digit guessed narrower than the
+        // font's puts "1000." on a second line, and the number then sits
+        // above its row's text.
+        let number_width = shape(widest_number(self.playlist.len()), MUTED, window)
+            .width
+            .ceil();
         let dragged = DraggedRows {
             count: self.playlist.selected_count().max(1),
             scale: self.scale(),
@@ -381,7 +417,7 @@ impl Player {
                     .into_any_element();
                 let mut tooltip = None;
                 if hovered.is_some() || self.reduce_motion {
-                    let number = f32::from(self.u(digits * DIGIT_WIDTH + 4.));
+                    let number = f32::from(number_width);
                     let queue_width =
                         queued.map(|n| f32::from(shape(format!("[{n}]"), ACCENT, window).width));
                     let length_width = f32::from(shape(length.clone(), muted, window).width);
@@ -446,9 +482,11 @@ impl Player {
                     .child(
                         div()
                             .flex_none()
-                            .w(self.u(digits * DIGIT_WIDTH + 4.))
+                            .w(number_width)
+                            .whitespace_nowrap()
                             .text_right()
                             .text_color(hsla(muted))
+                            .children(probe(format!("row number {row}")))
                             .child(format!("{}.", index + 1)),
                     )
                     .child(name)
@@ -458,7 +496,13 @@ impl Player {
                             .text_color(hsla(ACCENT))
                             .child(format!("[{n}]"))
                     }))
-                    .child(div().flex_none().text_color(hsla(muted)).child(length))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(hsla(muted))
+                            .children(probe(format!("row length {row}")))
+                            .child(length),
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -512,7 +556,8 @@ impl Player {
             .collect();
         // A long name under the pointer waits, then scrolls: draw on.
         if animating {
-            window.request_animation_frame();
+            self.row_moves = true;
+            self.draw_again(crate::vis::frame_delay(Duration::ZERO), window, cx);
         }
         rows
     }
@@ -593,7 +638,7 @@ impl Player {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    let drag = Drag::PlaylistEdge {
+                    let drag = Drag::BottomEdge {
                         from: f32::from(event.position.y),
                         height: this.settings.playlist_height,
                     };
@@ -609,7 +654,7 @@ mod tests {
     // attribute along.
     use super::{
         Adding, PROGRESS_AFTER, ROW_SCROLL_AFTER, RowPointer, adding_line, empty_text, list_height,
-        marquee_offset, name_room,
+        marquee_offset, name_room, widest_number,
     };
     use crate::ui::layout::{PL_LIST_TOP, PL_LIST_TOP_WITH_BAR};
 
@@ -706,5 +751,17 @@ mod tests {
         // A queue mark takes its width and one more gap.
         assert_eq!(name_room(428., 25., Some(18.), 26., 6., 20.), 321.);
         assert_eq!(name_room(30., 25., None, 26., 6., 20.), 0.);
+    }
+
+    #[test]
+    fn the_number_column_is_measured_on_the_last_rows_digit_count() {
+        // Short lists keep two digits, so 9 and 10 rows line up alike.
+        assert_eq!(widest_number(0), "00.");
+        assert_eq!(widest_number(9), "00.");
+        assert_eq!(widest_number(99), "00.");
+        assert_eq!(widest_number(100), "000.");
+        assert_eq!(widest_number(999), "000.");
+        assert_eq!(widest_number(1000), "0000.");
+        assert_eq!(widest_number(1196), "0000.");
     }
 }

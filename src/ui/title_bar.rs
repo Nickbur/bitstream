@@ -1,14 +1,26 @@
 //! The player's own thin title strip (spec BS5): a menu, the app name,
 //! Minimize and Close. The window is dragged by the strip and snaps to the
 //! screen and taskbar edges (spec 2): Windows moves it through the caption
-//! hit test, macOS follows the pointer itself.
+//! hit test, macOS follows the pointer itself. Along the strip's top runs the
+//! window's top edge, which stretches the playlist like its bottom edge.
 
-use super::Player;
 use super::app::{OpenSettings, Quit, ToggleAlwaysOnTop};
-use super::layout::STRIP_HEIGHT;
+use super::layout::{PL_GRIP, STRIP_HEIGHT};
 use super::theme::{HOVER, MUTED, STRIP, TEXT, hsla};
+use super::widgets::tip;
+use super::{Drag, Player};
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::*;
+
+#[cfg(target_os = "macos")]
+const MINIMIZE_SAYS: &str = "Minimize (Cmd+M)";
+#[cfg(not(target_os = "macos"))]
+const MINIMIZE_SAYS: &str = "Minimize";
+/// Close hides to the tray.
+#[cfg(target_os = "macos")]
+const CLOSE_SAYS: &str = "Close (Cmd+W)";
+#[cfg(not(target_os = "macos"))]
+const CLOSE_SAYS: &str = "Close (Alt+F4)";
 
 /// Width of a strip button, and the size its 16-grid icon is drawn at.
 const BUTTON_WIDTH: f32 = 32.;
@@ -74,9 +86,38 @@ impl Player {
             .show(point(px(0.), self.u(STRIP_HEIGHT)), window, cx);
     }
 
+    /// The window's top edge: dragging it stretches the playlist with the
+    /// window's bottom in place (spec 2). It lies over the strip's buttons and
+    /// drag area and hides them from the pointer there, so a press on it
+    /// never moves the window.
+    fn top_edge(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .id("window-top-edge")
+            .absolute()
+            .left_0()
+            .top_0()
+            .w_full()
+            .h(self.u(PL_GRIP))
+            .occlude()
+            .cursor(CursorStyle::ResizeUpDown)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    let drag = Drag::TopEdge {
+                        from: super::transport::screen_y(window, event.position),
+                        height: this.settings.playlist_height,
+                    };
+                    this.begin_drag(drag, event.position, cx);
+                }),
+            )
+    }
+
     pub(crate) fn title_strip(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        // Only the playlist stretches: without it the window keeps its height.
+        let top_edge = self.settings.show_playlist.then(|| self.top_edge(cx));
         div()
             .id("title-strip")
+            .relative()
             .w_full()
             .h(self.u(STRIP_HEIGHT))
             .flex()
@@ -86,6 +127,7 @@ impl Player {
             .child(
                 self.strip_button("strip-menu", "icons/menu.svg")
                     .cursor_pointer()
+                    .tooltip(tip("Menu"))
                     .on_click(cx.listener(|this, _, window, cx| this.show_menu(window, cx))),
             )
             .child(
@@ -128,11 +170,14 @@ impl Player {
             )
             .child(
                 self.strip_button("strip-minimize", "icons/minimize.svg")
+                    .tooltip(tip(MINIMIZE_SAYS))
                     .on_click(|_, window, _| window.minimize_window()),
             )
             .child(
                 self.strip_button("strip-close", "icons/close.svg")
+                    .tooltip(tip(CLOSE_SAYS))
                     .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
             )
+            .children(top_edge)
     }
 }

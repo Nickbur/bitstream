@@ -518,6 +518,11 @@ Section Install
     ${EndIf}
   ${EndIf}
 
+  ; Bitstream: an AI chat keeps `bitstream-do mcp` running for as long as it
+  ; is open, and a running program's file can't be replaced. It is ended;
+  ; the chat starts it again with its next request.
+  nsExec::Exec 'taskkill /F /IM bitstream-do.exe'
+
   !insertmacro CheckIfAppIsRunning
 
   ; Copy main executable
@@ -659,6 +664,10 @@ Section Uninstall
     ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --remove-file-types --remove-explorer-menu --remove-skill'
   ${EndIf}
 
+  ; Bitstream: `bitstream-do` an AI chat keeps running would stay behind with
+  ; its folder (see the Install section).
+  nsExec::Exec 'taskkill /F /IM bitstream-do.exe'
+
   !insertmacro CheckIfAppIsRunning
 
   ; Delete the app directory and its content from disk
@@ -717,6 +726,9 @@ Section Uninstall
   ${GetOptions} $CMDLINE "/UPDATE" $R0
   ${If} ${Errors}
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
+    ; Task Manager's Startup tab keeps its own on/off for the entry
+    ; (src/autostart.rs writes it too).
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "${PRODUCTNAME}"
     ; The install location the installer recorded, and the publisher key if
     ; no other app of the same publisher is left in it.
     DeleteRegKey HKCU "${MANUPRODUCTKEY}"

@@ -9,7 +9,7 @@ use super::{Entry, Location};
 use crate::text;
 use anyhow::{Context, Result};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, MAIN_SEPARATOR, Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -44,9 +44,37 @@ pub struct Item {
 /// the playlist's folder.
 fn location(line: &str, base: &Path) -> Location {
     match Location::parse(line) {
-        Location::File(path) if path.is_relative() => Location::File(base.join(path)),
+        Location::File(path) if path.is_relative() => {
+            // A list written on Windows separates with backslashes. Elsewhere
+            // a name may hold one, so a file that is there keeps it.
+            let foreign = !cfg!(windows) && line.contains('\\') && !base.join(&path).exists();
+            let path = if foreign {
+                PathBuf::from(path.to_string_lossy().replace('\\', "/"))
+            } else {
+                path
+            };
+            Location::File(normalized(&base.join(path)))
+        }
         other => other,
     }
+}
+
+/// The path with "." and ".." worked out by name, so one file reads the same
+/// however a list got to it.
+fn normalized(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) =>
+            {
+                out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out
 }
 
 /// How a location is written: relative under `base`, whole elsewhere, with
@@ -56,10 +84,17 @@ fn written(location: &Location, base: &Path) -> String {
     match location {
         Location::File(path) => {
             let path = path.strip_prefix(base).unwrap_or(path);
-            path.components()
+            let line = path
+                .components()
                 .collect::<PathBuf>()
                 .to_string_lossy()
-                .into_owned()
+                .into_owned();
+            // M3U would read a line starting with "#" as a comment.
+            if line.starts_with('#') {
+                format!(".{MAIN_SEPARATOR}{line}")
+            } else {
+                line
+            }
         }
         Location::Url(url) => url.clone(),
     }
@@ -68,8 +103,16 @@ fn written(location: &Location, base: &Path) -> String {
 /// A length in seconds as a playlist gives it; -1 and other negatives mean
 /// "unknown" (a stream).
 fn seconds(text: &str) -> Option<f64> {
-    text.trim().parse::<f64>().ok().filter(|s| *s >= 0.)
+    // A hand-written "inf" or "1e20" is no length either, and reaches code
+    // that can't hold one.
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|s| (0.0..=MAX_SECONDS).contains(s))
 }
+
+/// Longer than any track.
+const MAX_SECONDS: f64 = 100. * 3600.;
 
 pub fn parse(kind: Kind, text: &str, base: &Path) -> Vec<Item> {
     match kind {
@@ -142,6 +185,12 @@ fn parse_pls(text: &str, base: &Path) -> Vec<Item> {
         .collect()
 }
 
+/// A title on one line: a line break in a tag would start a line that reads
+/// as a path.
+fn one_line(title: &str) -> String {
+    title.replace(['\r', '\n'], " ")
+}
+
 /// The playlist file's text for `items`; `base` is the folder it is saved in.
 pub fn write(kind: Kind, items: &[Item], base: &Path) -> String {
     let mut out = String::new();
@@ -150,7 +199,7 @@ pub fn write(kind: Kind, items: &[Item], base: &Path) -> String {
             out.push_str("#EXTM3U\n");
             for item in items {
                 let length = item.duration.map_or(-1, |d| d.round() as i64);
-                let title = item.title.as_deref().unwrap_or("");
+                let title = one_line(item.title.as_deref().unwrap_or(""));
                 let _ = writeln!(out, "#EXTINF:{length},{title}");
                 let _ = writeln!(out, "{}", written(&item.location, base));
             }
@@ -160,7 +209,7 @@ pub fn write(kind: Kind, items: &[Item], base: &Path) -> String {
             for (n, item) in (1..).zip(items) {
                 let _ = writeln!(out, "File{n}={}", written(&item.location, base));
                 if let Some(title) = &item.title {
-                    let _ = writeln!(out, "Title{n}={title}");
+                    let _ = writeln!(out, "Title{n}={}", one_line(title));
                 }
                 let length = item.duration.map_or(-1, |d| d.round() as i64);
                 let _ = writeln!(out, "Length{n}={length}");
@@ -228,8 +277,7 @@ pub fn read(path: &Path) -> Result<Vec<Item>> {
 pub fn save(path: &Path, items: &[Item]) -> Result<()> {
     let kind = Kind::of(path).context("not a playlist file")?;
     let base = path.parent().unwrap_or(Path::new(""));
-    std::fs::write(path, write(kind, items, base))
-        .with_context(|| format!("cannot write {}", path.display()))
+    crate::config::write_atomic(path, &write(kind, items, base))
 }
 
 #[cfg(test)]
@@ -436,6 +484,64 @@ mod tests {
         );
         assert_eq!(lines[0].title, None, "the file brings its songs' own names");
         assert_eq!(lines[0].duration, None);
+    }
+
+    #[test]
+    fn a_name_starting_with_a_hash_and_a_title_of_two_lines_survive() {
+        let base = Path::new("D:/Music");
+        let items = [Item {
+            location: file("D:/Music/#1 Crush.mp3"),
+            title: Some("Crush\r\nBurn".into()),
+            duration: None,
+        }];
+        for kind in [Kind::M3u8, Kind::Pls] {
+            let back = parse(kind, &write(kind, &items, base), base);
+            assert_eq!(back.len(), 1, "{kind:?}");
+            assert_eq!(back[0].location, items[0].location);
+            assert_eq!(back[0].title.as_deref(), Some("Crush  Burn"));
+        }
+    }
+
+    #[test]
+    fn a_relative_line_reads_as_the_path_it_means() {
+        let base = Path::new("D:/Music/Lists");
+        let back = parse(Kind::M3u, "../x.mp3\n./a/../y.mp3\nRock\\z.mp3\n", base);
+        let locations: Vec<&Location> = back.iter().map(|item| &item.location).collect();
+        assert_eq!(
+            locations,
+            [
+                &file("D:/Music/x.mp3"),
+                &file("D:/Music/Lists/y.mp3"),
+                &file("D:/Music/Lists/Rock/z.mp3"),
+            ]
+        );
+    }
+
+    #[test]
+    fn lengths_no_track_has_are_unknown() {
+        let base = Path::new("");
+        for length in ["inf", "1e20", "NaN", "360001"] {
+            let m3u = parse(Kind::M3u, &format!("#EXTINF:{length},x\na.mp3\n"), base);
+            assert_eq!(m3u[0].duration, None, "{length}");
+            let pls = parse(Kind::Pls, &format!("File1=a.mp3\nLength1={length}\n"), base);
+            assert_eq!(pls[0].duration, None, "{length}");
+        }
+        let long = parse(Kind::M3u, "#EXTINF:36000,x\na.mp3\n", base);
+        assert_eq!(long[0].duration, Some(36_000.));
+    }
+
+    #[test]
+    fn a_save_that_fails_leaves_the_old_list_whole() {
+        let dir = std::env::temp_dir().join(format!("bitstream-list-fail-{}", std::process::id()));
+        // The temporary file can't be made where a folder has its name.
+        std::fs::create_dir_all(dir.join("mix.m3u8.tmp")).unwrap();
+        let path = dir.join("mix.m3u8");
+        std::fs::write(&path, "old.mp3\n").unwrap();
+        let saved = save(&path, &sample_items());
+        let kept = std::fs::read_to_string(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(saved.is_err());
+        assert_eq!(kept.unwrap(), "old.mp3\n");
     }
 
     #[test]

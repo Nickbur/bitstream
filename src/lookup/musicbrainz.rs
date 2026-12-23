@@ -22,10 +22,6 @@ const LIMIT: &str = "100";
 
 /// A score at or above this is a sure match: the title and the artist are
 /// the same or nearly, and the length is close.
-#[allow(
-    dead_code,
-    reason = "the table for many tracks ticks the sure matches (spec 6.1)"
-)]
 pub const SURE: f64 = 0.85;
 
 /// What the track says about itself.
@@ -185,6 +181,8 @@ pub enum Error {
     Offline(String),
     /// The answer isn't what MusicBrainz sends.
     Unreadable(String),
+    /// The lookup was called off before the request.
+    Cancelled,
 }
 
 impl fmt::Display for Error {
@@ -197,11 +195,21 @@ impl fmt::Display for Error {
             Error::Unreadable(why) => {
                 write!(f, "MusicBrainz sent an answer Bitstream can't read: {why}")
             }
+            Error::Cancelled => f.write_str("The search was stopped"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+impl From<http::Trouble> for Error {
+    fn from(trouble: http::Trouble) -> Error {
+        match trouble {
+            http::Trouble::Broken(why) => Error::Offline(why),
+            too_long @ http::Trouble::TooLong(_) => Error::Unreadable(too_long.to_string()),
+        }
+    }
+}
 
 /// Gets a page: the network, or a stand-in in a test.
 pub trait Client: Send + Sync {
@@ -292,14 +300,18 @@ fn date_of(candidate: &Candidate) -> String {
 
 /// How long to wait before try number `attempt` again (from 0) after
 /// MusicBrainz said it is busy: 1, 2, 4, 8 seconds, never shorter than what
-/// it asked for; none after the fourth.
+/// it asked for, up to [`MOST_WAIT`]; none after the fourth.
 pub fn retry_delay(attempt: usize, asked: Option<Duration>) -> Option<Duration> {
     if attempt >= RETRIES {
         return None;
     }
     let own = Duration::from_secs(1 << attempt);
-    Some(asked.map_or(own, |asked| own.max(asked)))
+    Some(asked.map_or(own, |asked| own.max(asked.min(MOST_WAIT))))
 }
+
+/// The longest wait taken at a service's word: a larger one would park the
+/// search for as long as the answer cares to say.
+pub const MOST_WAIT: Duration = Duration::from_secs(30);
 
 /// How many times a busy answer is tried again.
 const RETRIES: usize = 4;
@@ -587,6 +599,31 @@ pub fn wait_before_request(last: Option<Instant>, now: Instant, gap: Duration) -
     })
 }
 
+/// The last request to one service. Each service has one for the whole
+/// program: its limit counts every window and outside command together.
+pub struct Throttle {
+    gap: Duration,
+    last: Mutex<Option<Instant>>,
+}
+
+impl Throttle {
+    pub const fn new(gap: Duration) -> Throttle {
+        Throttle {
+            gap,
+            last: Mutex::new(None),
+        }
+    }
+
+    /// Wait for the turn and take it.
+    pub fn wait(&self) {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        std::thread::sleep(wait_before_request(*last, Instant::now(), self.gap));
+        *last = Some(Instant::now());
+    }
+}
+
+static PACE: Throttle = Throttle::new(MIN_GAP);
+
 /// The usual gap between two requests.
 pub const GAP: Duration = MIN_GAP;
 /// The gap for a while after MusicBrainz said it is busy.
@@ -617,28 +654,19 @@ impl Pacing {
 /// MusicBrainz over HTTPS: the client the updater brings (`reqwest`).
 pub struct Http {
     client: reqwest::blocking::Client,
-    last: Mutex<Option<Instant>>,
 }
 
 impl Http {
     pub fn new() -> Result<Http, Error> {
         let client =
             http::client(Duration::from_secs(15)).map_err(|e| Error::Offline(e.to_string()))?;
-        Ok(Http {
-            client,
-            last: Mutex::new(None),
-        })
+        Ok(Http { client })
     }
 }
 
 impl Client for Http {
     fn get(&self, url: &str) -> Result<String, Error> {
-        {
-            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-            let wait = wait_before_request(*last, Instant::now(), MIN_GAP);
-            std::thread::sleep(wait);
-            *last = Some(Instant::now());
-        }
+        PACE.wait();
         let response = self
             .client
             .get(url)
@@ -652,9 +680,7 @@ impl Client for Http {
         if !status.is_success() {
             return Err(Error::Offline(format!("it answered {status}")));
         }
-        response
-            .text()
-            .map_err(|e| Error::Offline(http::describe(&e)))
+        Ok(http::text(response, http::MOST_TEXT)?)
     }
 }
 
@@ -879,6 +905,7 @@ mod tests {
                 Err(Error::Offline(why)) => Err(Error::Offline(why.clone())),
                 Err(Error::Busy(asked)) => Err(Error::Busy(*asked)),
                 Err(Error::Unreadable(why)) => Err(Error::Unreadable(why.clone())),
+                Err(Error::Cancelled) => Err(Error::Cancelled),
             }
         }
     }
@@ -995,6 +1022,20 @@ mod tests {
     }
 
     #[test]
+    fn two_clients_share_one_pace() {
+        let answer =
+            || b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec();
+        let (address, served) = http::serve(vec![answer(), answer()]);
+        let [first, second] = [(); 2].map(|()| Http::new().unwrap());
+        first.get(&address).unwrap();
+        let sent = Instant::now();
+        second.get(&address).unwrap();
+        // The first went out a moment before its answer came.
+        assert!(sent.elapsed() > MIN_GAP - Duration::from_millis(100));
+        served.join().unwrap();
+    }
+
+    #[test]
     fn a_busy_answer_is_tried_again_after_one_two_four_and_eight_seconds() {
         let second = Duration::from_secs;
         assert_eq!(retry_delay(0, None), Some(second(1)));
@@ -1006,6 +1047,9 @@ mod tests {
         assert_eq!(retry_delay(0, Some(second(5))), Some(second(5)));
         assert_eq!(retry_delay(3, Some(second(5))), Some(second(8)));
         assert_eq!(retry_delay(1, Some(second(2))), Some(second(2)));
+        // Nor longer than the cap, whatever the answer says.
+        assert_eq!(retry_delay(0, Some(second(86_400))), Some(MOST_WAIT));
+        assert_eq!(MOST_WAIT, second(30));
     }
 
     /// Answers busy a number of times, then with `body`.

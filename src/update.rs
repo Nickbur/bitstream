@@ -18,8 +18,11 @@ const RELEASES_URL: &str = "https://github.com/Nickbur/bitstream/releases";
 /// (`cargo packager signer`). A download that doesn't match it is rejected.
 const PUBLIC_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU5RkI5ODEzNEI1MDFEMTYKUldRV0hWQkxFNWo3NlcySHhVMlh6MVM1MXJDaGViL0ptemZKVGVCdXVlNFEwTWpBV2x1MkVQVDAK";
 
-/// Long enough for an installer of a few megabytes on a slow line.
-const TIMEOUT: Duration = Duration::from_secs(120);
+/// The question to GitHub: an answer of a few kilobytes.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+/// The download as a whole: about 20 MB with the decoders and the MIDI bank,
+/// which takes minutes on a slow line.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// Where updates come from: the release feed, or a test server in tests.
 #[derive(Clone)]
@@ -72,13 +75,16 @@ pub fn check(feed: &Feed, current: &str) -> Result<Option<Available>, String> {
     let updater = UpdaterBuilder::new(version, config)
         .header("User-Agent", format!("Bitstream/{current}"))
         .map_err(|e| e.to_string())?
-        .timeout(TIMEOUT)
+        .timeout(CHECK_TIMEOUT)
         .build()
         .map_err(|e| e.to_string())?;
     let update = updater.check().map_err(|e| describe(&e))?;
-    Ok(update.map(|update| Available {
-        version: update.version.clone(),
-        update,
+    Ok(update.map(|mut update| {
+        update.timeout = Some(DOWNLOAD_TIMEOUT);
+        Available {
+            version: update.version.clone(),
+            update,
+        }
     }))
 }
 
@@ -165,6 +171,12 @@ pub fn install_kind() -> Install {
     let Ok(exe) = std::env::current_exe() else {
         return Install::Elsewhere;
     };
+    // A copy started from the disk image (or moved aside by Gatekeeper's
+    // translocation) can't replace itself: the update would fail on a
+    // read-only disk. It gets the download page instead.
+    if crate::autostart::runs_from_read_only_place() {
+        return Install::Elsewhere;
+    }
     if platform::installed_by_installer(&exe) {
         Install::Installer
     } else {
@@ -255,7 +267,7 @@ mod platform {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
@@ -265,6 +277,13 @@ mod tests {
     const TEST_PUBLIC_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDk2OTExQTA5MkNBMEQxRkYKUldULzBhQXNDUnFSbGdhSlhzOVpkZERteUd5WC9CRzNhbUp2WGVsL1Y1ZVoyU3l3S1dyUzBtS0QK";
     const TEST_SIGNATURE: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIGNhcmdvLXBhY2thZ2VyIHNlY3JldCBrZXkKUlVULzBhQXNDUnFSbHRaaGdMVGxkYzcwb29Fc1FrenVqVkMxYWUzR2I4WXUrOWdkVTVzam90UmpQMzR6TjU1ODJXWnFkMHNJU0krSzRVQW4xRWlnVGh5ZUdCNTA0MEw1YXdZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MTYzMzI4CWZpbGU6c2FtcGxlLmJpbgpaZnBFaGNIZFA2UEowYWNBYmp6QmY3aHd2RThEeGFvSEFTM080STZWRE1zbjBId3NyekpLcllZYlZQZjF4Y2dlWGdQRmF5dXV4TWFuZDBnMENiUE9DZz09Cg==";
     const SAMPLE: &[u8] = b"Bitstream test installer 1.2.0";
+
+    /// Version 1.2.0, as a check against a test feed finds it.
+    pub(crate) fn found() -> Available {
+        check(&serve(SAMPLE), "1.0.0")
+            .unwrap()
+            .expect("1.2.0 is newer")
+    }
 
     /// Serve `latest.json` for version 1.2.0 and `installer` as its download,
     /// for as many requests as the test makes. Returns the feed.
@@ -311,6 +330,11 @@ mod tests {
         let feed = serve(SAMPLE);
         let available = check(&feed, "1.0.0").unwrap().expect("1.2.0 is newer");
         assert_eq!(available.version, "1.2.0");
+        assert_eq!(
+            available.update.timeout,
+            Some(DOWNLOAD_TIMEOUT),
+            "the download has minutes, the question seconds"
+        );
         assert_eq!(download(&available).unwrap(), SAMPLE);
     }
 

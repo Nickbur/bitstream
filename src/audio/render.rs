@@ -59,7 +59,9 @@ impl Render {
             self.eq_version = version;
             self.equalizer.set(shared.equalizer.values());
         }
-        let playing = shared.status() == Status::Playing;
+        // A flush on its way fades out like a pause, so the sound cut off
+        // doesn't click.
+        let playing = shared.status() == Status::Playing && !shared.ducking.load(Ordering::Acquire);
         let tap_wanted = shared.tap_wanted.load(Ordering::Relaxed);
         channel_gains(
             shared.volume(),
@@ -108,6 +110,9 @@ impl Render {
             out.copy_from_slice(&self.frame);
         }
         shared.played.fetch_add(taken, Ordering::Relaxed);
+        shared
+            .audible
+            .store(!self.fade.is_silent(), Ordering::Release);
     }
 }
 
@@ -144,6 +149,47 @@ mod tests {
         render(&shared, &stereo_sine(440., 0.5, 2_000));
         shared.tap.latest(&mut heard);
         assert!(heard.iter().any(|&s| s.abs() > 0.1), "the tap fills again");
+    }
+
+    /// Before a flush the sound fades out as on a pause, takes nothing more
+    /// from the buffer once silent, and says it is silent; after it, the new
+    /// sound fades in.
+    #[test]
+    fn a_flush_on_its_way_fades_the_sound_out_first() {
+        let shared = playing(1.);
+        let input = stereo_sine(997., 0.9, 9600);
+        let (mut producer, mut consumer) = RingBuffer::new(input.len());
+        for &sample in &input {
+            producer.push(sample).unwrap();
+        }
+        let mut render = Render::new(48_000, 2, &shared);
+        let mut out = vec![0.; 2 * 2400];
+        render.fill(&shared, &mut consumer, &mut out);
+        assert!(shared.audible.load(Ordering::Relaxed));
+        shared.ducking.store(true, Ordering::Relaxed);
+        render.fill(&shared, &mut consumer, &mut out);
+        let fade = 2 * 600;
+        let steps = out[..fade].windows(2).map(|pair| (pair[1] - pair[0]).abs());
+        assert!(steps.fold(0f32, f32::max) < 0.2, "no jump while it fades");
+        assert!(
+            out[fade..].iter().all(|&s| s == 0.),
+            "silent after the fade"
+        );
+        assert!(!shared.audible.load(Ordering::Relaxed));
+        let taken = shared.played.load(Ordering::Relaxed);
+        render.fill(&shared, &mut consumer, &mut out);
+        assert_eq!(
+            shared.played.load(Ordering::Relaxed),
+            taken,
+            "nothing more taken"
+        );
+        shared.ducking.store(false, Ordering::Relaxed);
+        render.fill(&shared, &mut consumer, &mut out);
+        assert!(
+            out[..8].iter().all(|s| s.abs() < 0.01),
+            "the sound comes back from silence"
+        );
+        assert!(shared.audible.load(Ordering::Relaxed));
     }
 
     /// Push `input` and render as many frames, in callback-sized pieces.

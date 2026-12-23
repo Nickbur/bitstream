@@ -266,6 +266,17 @@ pub fn save_failed(path: &Path, kind: Option<ErrorKind>, other: &str) -> String 
     )
 }
 
+/// A data file that couldn't be used at start: where its content is now, and
+/// what the player does without it (spec 3, Errors).
+pub fn damaged(path: &Path, kept_aside: bool, instead: &str) -> String {
+    let name = last_part(path);
+    if kept_aside {
+        format!("{name} couldn't be read: it is kept as {name}.damaged and {instead}")
+    } else {
+        format!("{name} couldn't be read or moved: it is left as it is and {instead}")
+    }
+}
+
 /// An equalizer value in dB, signed: "+4.5 dB", "0.0 dB", "-12.0 dB".
 pub fn decibels(db: f32) -> String {
     if db > 0. {

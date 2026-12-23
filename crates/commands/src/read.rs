@@ -207,7 +207,9 @@ fn tag_change(rest: &[&str]) -> Option<TagChange> {
             full(word).map(Cover::From)
         }
     })?;
-    let found = given.read_value("found", |word| words::number(word.strip_prefix('c')?))?;
+    let found = given.read_value("found", |word| {
+        words::number(word.strip_prefix('c')?).filter(|number| *number > 0)
+    })?;
     // Nothing to write, or a "replace" with nothing found to replace by.
     if (tags.is_empty() && cover.is_none() && found.is_none())
         || (given.has("replace") && found.is_none())

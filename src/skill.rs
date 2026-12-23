@@ -1,8 +1,9 @@
 //! The guide AI agents read about the player (spec 8.1, BS64): the
 //! installer puts it into their folders, and a copy without an installer
-//! puts it there on its first start. It is written again when the version
-//! changes, not on every start, so a user who deleted it isn't fought. The
-//! switch in Settings, General takes it away and keeps it away.
+//! puts it there on its first start. A deleted guide comes back only when
+//! the version changes, so a user who deleted it isn't fought; one that is
+//! there is rewritten as soon as it says something else, so it never names a
+//! program that has moved. The switch in Settings, General takes it away and keeps it away.
 
 use crate::settings::Settings;
 use commands::guide::{BODY, DESCRIPTION};
@@ -34,11 +35,18 @@ pub fn put(on: bool, home: &Path, program: &Path) -> io::Result<Done> {
 }
 
 /// At a start, and for the installer (`always`): write the guide when the
-/// switch is on and this version hasn't written it yet. Whether the
-/// settings changed and want saving.
+/// switch is on and this version hasn't written it yet, else bring the one
+/// that is there up to date. Whether the settings changed and want saving.
 pub fn keep(settings: &mut Settings, home: &Path, program: &Path, always: bool) -> bool {
     let written = settings.skill_version.as_deref() == Some(VERSION);
-    if !settings.tell_ai_agents || (written && !always) {
+    if !settings.tell_ai_agents {
+        return false;
+    }
+    if written && !always {
+        let text = skill::text(&commands::APP, VERSION, program, DESCRIPTION, BODY);
+        if let Err(e) = skill::refresh(&commands::APP, &text, home) {
+            log::warn!("cannot bring the guide for AI agents up to date: {e}");
+        }
         return false;
     }
     match put(true, home, program) {
@@ -95,6 +103,24 @@ mod tests {
         // The installer of the next version, or this one again, writes it.
         assert!(!keep(&mut settings, &home, program, true));
         assert!(guide(&home).exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_guide_that_names_a_program_that_moved_is_rewritten_at_a_start() {
+        let home = home("moved");
+        let mut settings = Settings::default();
+        keep(
+            &mut settings,
+            &home,
+            Path::new("/Volumes/Bitstream/bitstream-do"),
+            false,
+        );
+        let moved = Path::new("/Applications/Bitstream.app/bitstream-do");
+        assert!(!keep(&mut settings, &home, moved, false));
+        let text = std::fs::read_to_string(guide(&home)).expect("the guide");
+        assert!(text.contains("\"/Applications/Bitstream.app/bitstream-do\" help"));
+        assert!(!text.contains("/Volumes/"));
         let _ = std::fs::remove_dir_all(&home);
     }
 

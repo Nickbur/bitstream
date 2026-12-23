@@ -197,35 +197,22 @@ impl Equalizer {
     /// The equalizer in `path`, or the defaults when there is none yet or the
     /// file can't be read.
     pub fn load(path: &Path) -> Equalizer {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Equalizer::default(),
-            Err(e) => {
-                log::warn!("cannot read {}: {e}; using the defaults", path.display());
-                return Equalizer::default();
-            }
+        let Some(mut eq) =
+            crate::config::read_data(path, |text| serde_json::from_str::<Equalizer>(text))
+        else {
+            return Equalizer::default();
         };
-        match serde_json::from_str::<Equalizer>(&text) {
-            Ok(mut eq) => {
-                eq.curve = eq.curve.sanitized();
-                for preset in &mut eq.presets {
-                    preset.curve = preset.curve.sanitized();
-                }
-                eq
-            }
-            Err(e) => {
-                log::warn!("cannot parse {}: {e}; using the defaults", path.display());
-                Equalizer::default()
-            }
+        eq.curve = eq.curve.sanitized();
+        for preset in &mut eq.presets {
+            preset.curve = preset.curve.sanitized();
         }
+        eq
     }
 
     /// Write it through a temporary file, as the settings are.
     pub fn save(&self, path: &Path) -> Result<()> {
         let text = serde_json::to_string_pretty(self).context("serialize the equalizer")?;
-        let temp = path.with_extension("json.tmp");
-        std::fs::write(&temp, text).with_context(|| format!("cannot write {}", temp.display()))?;
-        std::fs::rename(&temp, path).with_context(|| format!("cannot replace {}", path.display()))
+        crate::config::write_atomic(path, &text)
     }
 
     /// A preset's curve, built-in or own.
@@ -324,8 +311,9 @@ impl Equalizer {
             .find(|preset| same_name(&preset.name, &name))
         {
             Some(preset) => {
-                preset.name = name.clone();
                 preset.curve = curve;
+                let old = std::mem::replace(&mut preset.name, name.clone());
+                self.follow_rename(&old, &name);
             }
             None => self.presets.push(Preset {
                 name: name.clone(),
@@ -343,13 +331,19 @@ impl Equalizer {
             return Ok(());
         };
         preset.name = new.clone();
+        self.follow_rename(old, &new);
+        Ok(())
+    }
+
+    /// What named a preset by its old spelling names it by the new one: AUTO
+    /// matches names exactly.
+    fn follow_rename(&mut self, old: &str, new: &str) {
         for name in self.assigned.values_mut().filter(|name| *name == old) {
-            *name = new.clone();
+            *name = new.to_string();
         }
         if self.active.as_deref() == Some(old) {
-            self.active = Some(new);
+            self.active = Some(new.to_string());
         }
-        Ok(())
     }
 
     /// Delete an own preset; the tracks AUTO gave it forget it.
@@ -531,6 +525,32 @@ mod tests {
     }
 
     #[test]
+    fn saving_under_another_case_keeps_auto_s_tracks() {
+        let mut eq = Equalizer {
+            auto: true,
+            ..Equalizer::default()
+        };
+        eq.save_preset("Late Night").unwrap();
+        eq.apply_preset("Late Night", Some(TRACK));
+        eq.save_preset("late night").unwrap();
+        assert!(eq.track_started(TRACK));
+        assert_eq!(eq.active.as_deref(), Some("late night"));
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept_when_the_equalizer_is_saved() {
+        let path =
+            std::env::temp_dir().join(format!("bitstream-eq-damaged-{}.json", std::process::id()));
+        let aside = path.with_extension("json.damaged");
+        std::fs::write(&path, "{ on: ").unwrap();
+        Equalizer::load(&path).save(&path).unwrap();
+        let kept = std::fs::read_to_string(&aside);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&aside);
+        assert_eq!(kept.unwrap(), "{ on: ");
+    }
+
+    #[test]
     fn the_equalizer_comes_back_from_its_file() {
         let path = std::env::temp_dir().join(format!("bitstream-eq-{}.json", std::process::id()));
         let mut eq = Equalizer {
@@ -552,6 +572,7 @@ mod tests {
         std::fs::write(&path, "{ on: ").unwrap();
         let broken = Equalizer::load(&path);
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("json.damaged"));
         assert_eq!(back, eq);
         assert_eq!(clamped.curve.preamp, 12.);
         assert_eq!(clamped.curve.bands[0], 1.5);

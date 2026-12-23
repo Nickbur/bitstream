@@ -28,6 +28,14 @@ pub fn serve<C: Serialize>(
             continue;
         }
         let reply = match serde_json::from_str::<Value>(&line) {
+            Ok(Value::Array(batch)) if !batch.is_empty() => {
+                let replies: Vec<Value> = batch
+                    .iter()
+                    .filter_map(|message| answer(app, about, read, message))
+                    .collect();
+                // A batch of notifications alone gets nothing back.
+                (!replies.is_empty()).then_some(Value::Array(replies))
+            }
             Ok(message) => answer(app, about, read, &message),
             Err(e) => Some(error(Value::Null, -32700, &format!("Parse error: {e}"))),
         };
@@ -47,6 +55,9 @@ fn answer<C: Serialize>(
     read: &Reading<C>,
     message: &Value,
 ) -> Option<Value> {
+    if !message.is_object() {
+        return Some(error(Value::Null, -32600, "Invalid Request"));
+    }
     let id = message.get("id")?.clone();
     let params = message.get("params").cloned().unwrap_or(Value::Null);
     let result = match message.get("method").and_then(Value::as_str) {
@@ -93,7 +104,7 @@ fn tools(app: &App) -> Value {
         },
         {
             "name": "run",
-            "description": format!("Tells {name} to do something, in the words of its command line, like \"volume 35\" or \"list --genre jazz --count 20\". Quote a value of several words. The answer is the app's JSON."),
+            "description": format!("Tells {name} to do something, in the words of its command line, like \"volume 35\" or \"list --genre jazz --count 20\". Put double or single quotes around a whole value of several words; a quote inside a word stays as it is, and a quote left open is refused. The answer is the app's JSON."),
             "inputSchema": {
                 "type": "object",
                 "properties": { "command": { "type": "string" } },
@@ -110,7 +121,14 @@ fn call<C: Serialize>(app: &App, read: &Reading<C>, params: &Value) -> Value {
         Some("help") => std::iter::once("help".to_string())
             .chain(argument("command"))
             .collect(),
-        Some("run") => words(&argument("command").unwrap_or_default()),
+        Some("run") => match words(&argument("command").unwrap_or_default()) {
+            Some(words) => words,
+            None => {
+                return told(&crate::Answer::Misunderstood(
+                    "A quote is left open. Close it, or leave the quote inside a word.".into(),
+                ));
+            }
+        },
         _ => {
             return json!({
                 "content": [{ "type": "text", "text": "There is no such tool: state, help and run are." }],
@@ -118,26 +136,33 @@ fn call<C: Serialize>(app: &App, read: &Reading<C>, params: &Value) -> Value {
             });
         }
     };
-    let answer = respond(app, words, read);
+    told(&respond(app, words, read))
+}
+
+fn told(answer: &crate::Answer) -> Value {
     let failed = !matches!(answer, crate::Answer::Done(_));
     json!({
-        "content": [{ "type": "text", "text": serde_json::to_string(&answer).expect("an answer is plain data") }],
+        "content": [{ "type": "text", "text": serde_json::to_string(answer).expect("an answer is plain data") }],
         "isError": failed,
     })
 }
 
 /// A line taken apart as a shell does: spaces between words, and double or
-/// single quotes around a word with spaces.
-pub(crate) fn words(line: &str) -> Vec<String> {
+/// single quotes around a word with spaces. A quote opens only where a word
+/// starts and closes only where it ends, so the apostrophe of "Don't" stays.
+/// None when a quote is left open.
+pub(crate) fn words(line: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quote = None;
     let mut started = false;
-    for letter in line.chars() {
+    let mut letters = line.chars().peekable();
+    while let Some(letter) = letters.next() {
+        let ends_word = letters.peek().is_none_or(|next| next.is_whitespace());
         match (quote, letter) {
-            (Some(open), _) if letter == open => quote = None,
+            (Some(open), _) if letter == open && ends_word => quote = None,
             (Some(_), _) => word.push(letter),
-            (None, '"' | '\'') => {
+            (None, '"' | '\'') if !started => {
                 quote = Some(letter);
                 started = true;
             }
@@ -156,7 +181,7 @@ pub(crate) fn words(line: &str) -> Vec<String> {
     if started {
         words.push(word);
     }
-    words
+    quote.is_none().then_some(words)
 }
 
 #[cfg(test)]
@@ -308,19 +333,76 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_is_answered_element_by_element_and_junk_is_an_invalid_request() {
+        let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        let replies = talk(
+            &app("batch"),
+            &[
+                json!([
+                    request(1, "ping", json!({})),
+                    note.clone(),
+                    7,
+                    request(2, "ping", json!({}))
+                ]),
+                json!([note]),
+                json!([]),
+                json!("hello"),
+            ],
+        );
+        assert_eq!(replies.len(), 3);
+        let batch = replies[0].as_array().expect("an array");
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0]["id"], 1);
+        assert_eq!(batch[1]["error"]["code"], -32600);
+        assert_eq!(batch[2]["id"], 2);
+        for invalid in &replies[1..] {
+            assert_eq!(invalid["error"]["code"], -32600);
+            assert_eq!(invalid["id"], Value::Null);
+        }
+    }
+
+    #[test]
+    fn a_quote_left_open_is_misunderstood_and_one_inside_a_word_is_kept() {
+        assert_eq!(words("set-tags 1 --title \"Obijmy"), None);
+        assert_eq!(words("preset save 'Late night"), None);
+        assert_eq!(
+            words("set-tags 1 --title Don't Stop").expect("no open quote"),
+            ["set-tags", "1", "--title", "Don't", "Stop"]
+        );
+        assert_eq!(
+            words("set-tags 1 --title 'Don't Stop'").expect("closed"),
+            ["set-tags", "1", "--title", "Don't Stop"]
+        );
+        let replies = talk(
+            &app("open-quote"),
+            &[request(
+                1,
+                "tools/call",
+                json!({ "name": "run", "arguments": { "command": "add \"D:/Music" } }),
+            )],
+        );
+        assert_eq!(replies[0]["result"]["isError"], true);
+        assert!(
+            replies[0]["result"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("{\"misunderstood\""))
+        );
+    }
+
+    #[test]
     fn words_are_taken_apart_as_a_shell_does() {
         assert_eq!(
-            words("  add \"D:/My Music\" --play "),
+            words("  add \"D:/My Music\" --play ").expect("closed"),
             ["add", "D:/My Music", "--play"]
         );
         assert_eq!(
-            words("set-tags 1 --title ''"),
+            words("set-tags 1 --title ''").expect("closed"),
             ["set-tags", "1", "--title", ""]
         );
         assert_eq!(
-            words("preset save 'Late night'"),
+            words("preset save 'Late night'").expect("closed"),
             ["preset", "save", "Late night"]
         );
-        assert!(words("   ").is_empty());
+        assert!(words("   ").expect("closed").is_empty());
     }
 }

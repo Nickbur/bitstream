@@ -20,6 +20,12 @@ pub const WEDGE_BARS: usize = 16;
 const WEDGE_GAP: f32 = 3.;
 const WEDGE_LOWEST: f32 = 4.;
 
+/// Trackpads and the Magic Mouse report a swipe as many small moves in
+/// pixels: this many make one step.
+const PIXELS_PER_STEP: f32 = 20.;
+/// From silence to full volume.
+const MOST_STEPS: f32 = 20.;
+
 /// The balance scale, in design units from the row's top: the line's middle
 /// and thickness, the needle's width, and the letters' size and top.
 const SCALE_LINE: (f32, f32) = (6., 2.);
@@ -52,6 +58,34 @@ impl Tick {
             Tick::Side | Tick::Centre => MUTED,
         }
     }
+}
+
+/// How far a scroll turns, in wheel notches. Windows counts a wheel in lines,
+/// `lines_per_notch` of them to a notch, and a precision touchpad sends small
+/// parts of one. macOS (no number given) sends one event a notch, whose size
+/// its acceleration changes: a slow notch is a tenth of a line.
+fn notches(delta: ScrollDelta, lines_per_notch: Option<f32>) -> f32 {
+    match delta {
+        ScrollDelta::Pixels(moved) => f32::from(moved.y) / PIXELS_PER_STEP,
+        ScrollDelta::Lines(moved) => match lines_per_notch {
+            Some(lines) => moved.y / lines,
+            None if moved.y == 0. => 0.,
+            None => moved.y.signum(),
+        },
+    }
+}
+
+/// The whole steps due once `turned` notches are added to the `pending` part
+/// of one, and the part left over. A change of direction starts afresh.
+fn wheel_steps(pending: f32, turned: f32) -> (i8, f32) {
+    let total = if pending * turned < 0. {
+        turned
+    } else {
+        pending + turned
+    };
+    // Twenty twentieths must add up to a step despite rounding.
+    let steps = (total + 1e-3 * total.signum()).trunc();
+    (steps.clamp(-MOST_STEPS, MOST_STEPS) as i8, total - steps)
 }
 
 /// Bar `i` of a wedge `width` by `height`: its left edge, top, width and
@@ -127,11 +161,11 @@ impl Player {
                 }),
             )
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
-                let turned = event.delta.pixel_delta(px(16.)).y;
-                if turned > px(0.) {
-                    this.nudge_volume(1, cx);
-                } else if turned < px(0.) {
-                    this.nudge_volume(-1, cx);
+                let turned = notches(event.delta, super::platform::wheel_lines_per_notch());
+                let (steps, pending) = wheel_steps(this.wheel, turned);
+                this.wheel = pending;
+                if steps != 0 {
+                    this.nudge_volume(steps, cx);
                 }
             }))
             .child(
@@ -213,9 +247,13 @@ impl Player {
 
 #[cfg(test)]
 mod tests {
-    use super::{Tick, WEDGE_BARS, WEDGE_GAP, needle_x, ticks, wedge_bar, wedge_color, wedge_lit};
+    use super::{
+        Tick, WEDGE_BARS, WEDGE_GAP, needle_x, notches, ticks, wedge_bar, wedge_color, wedge_lit,
+        wheel_steps,
+    };
     use crate::ui::layout::{BALANCE, VOLUME};
     use crate::ui::theme::{ACCENT, LEVEL_HIGH, LEVEL_TOP};
+    use gpui_kit::{ScrollDelta, point, px};
 
     #[test]
     fn the_wedge_rises_from_left_to_right_across_the_whole_row() {
@@ -253,6 +291,35 @@ mod tests {
             "the next 2/8"
         );
         assert!(colors[14..].iter().all(|&c| c == LEVEL_TOP), "the last 1/8");
+    }
+
+    #[test]
+    fn a_wheel_notch_is_a_step_and_small_moves_add_up_to_one() {
+        let lines = |y| ScrollDelta::Lines(point(0., y));
+        let pixels = |y| ScrollDelta::Pixels(point(px(0.), px(y)));
+        // Windows: three lines to the notch, and a touchpad's fortieth of it.
+        assert_eq!(notches(lines(3.), Some(3.)), 1.);
+        assert_eq!(notches(lines(-0.075), Some(3.)), -0.025);
+        // macOS: a notch is a notch however fast the wheel turns.
+        assert_eq!(notches(lines(0.1), None), 1.);
+        assert_eq!(notches(lines(-7.), None), -1.);
+        assert_eq!(notches(lines(0.), None), 0.);
+        assert_eq!(notches(pixels(5.), None), 0.25);
+        assert_eq!(notches(pixels(-40.), Some(3.)), -2.);
+
+        let mut pending = 0.;
+        let mut steps = Vec::new();
+        for _ in 0..20 {
+            let (step, rest) = wheel_steps(pending, 0.05);
+            pending = rest;
+            steps.push(step);
+        }
+        assert_eq!(steps.iter().filter(|&&step| step != 0).count(), 1);
+        assert_eq!(steps[19], 1, "on the twentieth");
+        assert_eq!(wheel_steps(0.75, -0.5), (0, -0.5), "back: from nothing");
+        assert_eq!(wheel_steps(-0.5, -0.5).0, -1);
+        assert_eq!(wheel_steps(0.5, 0.), (0, 0.5), "sideways changes nothing");
+        assert_eq!(wheel_steps(0., -5000.).0, -20, "no more than the whole way");
     }
 
     #[test]

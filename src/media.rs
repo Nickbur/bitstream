@@ -203,8 +203,67 @@ pub fn cover(track: &Path) -> Option<Vec<u8>> {
 }
 
 fn embedded_cover(track: &Path) -> Option<Vec<u8>> {
-    let file = lofty::read_from_path(track).ok()?;
+    let mut file = lofty::read_from_path(track).ok()?;
+    lift_ape_pictures(&mut file);
     front_picture(&file).map(|picture| picture.data().to_vec())
+}
+
+/// lofty keeps the pictures of an APE tag as items it doesn't name, out of
+/// sight of the tag's pictures: move them there, so a cover in .ape, .wv,
+/// .mpc or an MP3's APE tag is read and replaced like any other.
+pub fn lift_ape_pictures(file: &mut lofty::file::TaggedFile) {
+    use lofty::ape::APE_PICTURE_TYPES;
+    use lofty::picture::Picture;
+    use lofty::tag::{ItemValue, TagType};
+    let Some(tag) = file.tag_mut(TagType::Ape) else {
+        return;
+    };
+    let mut pictures = Vec::new();
+    let mut lifted = through_ape(tag, |ape| {
+        for key in APE_PICTURE_TYPES {
+            let held = ape.get(key).and_then(|item| match item.value() {
+                ItemValue::Binary(bytes) => Picture::from_ape_bytes(key, bytes).ok(),
+                _ => None,
+            });
+            if let Some(picture) = held {
+                ape.remove(key);
+                pictures.push(picture);
+            }
+        }
+    });
+    if pictures.is_empty() {
+        return;
+    }
+    for picture in pictures {
+        lifted.push_picture(picture);
+    }
+    *tag = lifted;
+}
+
+/// Before a write: lofty's writer passes over the pictures of an APE tag, so
+/// they go back to being the items [`lift_ape_pictures`] made them from.
+pub fn lower_ape_pictures(file: &mut lofty::file::TaggedFile) {
+    use lofty::tag::TagType;
+    if let Some(tag) = file.tag_mut(TagType::Ape)
+        && tag.picture_count() > 0
+    {
+        *tag = through_ape(tag, |_| {});
+    }
+}
+
+/// `tag` taken through its APE form, where pictures are items, and back. Its
+/// text items are set aside: the conversion would join those that share a
+/// name.
+fn through_ape(tag: &Tag, change: impl FnOnce(&mut lofty::ape::ApeTag)) -> Tag {
+    let mut rest = tag.clone();
+    rest.retain(|_| false);
+    let mut ape = lofty::ape::ApeTag::from(rest);
+    change(&mut ape);
+    let mut back = Tag::from(ape);
+    for item in tag.items() {
+        back.push(item.clone());
+    }
+    back
 }
 
 /// The picture a file shows as its cover: the front cover, else the first

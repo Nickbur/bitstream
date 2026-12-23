@@ -17,6 +17,8 @@ Bitstream is the music player on this computer. Control it with its console prog
 
     "{program}" <command>
 
+In PowerShell a quoted path needs `&` before it: `& "{program}" <command>`.
+
 Run `"{program}" help` once: it lists every command with its options and examples. Every command prints one line of
 JSON, `{"done": ...}`, `{"failed": "why"}` or `{"misunderstood": "why"}`, and ends with 0, 1 or 2. A player that isn't
 running starts by itself, hidden in the tray, with the user's own playlist.
@@ -44,3 +46,13 @@ running starts by itself, hidden in the tray, with the user's own playlist.
   `job <number>` tells how it went.
 - For chats without a terminal the same commands come as MCP: `"{program}" mcp`.
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn powershell_users_are_told_how_to_call_the_program() {
+        assert!(BODY.contains("`& \"{program}\" <command>`"));
+    }
+}

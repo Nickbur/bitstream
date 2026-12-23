@@ -91,7 +91,9 @@ a double click.
 ## Control from other programs and AI agents
 
 `bitstream-do`, a small console program next to the player, gives the player commands from a terminal, a script or an
-AI agent, and answers each with one line of JSON. Everything the window can do has a command:
+AI agent, and answers each with one line of JSON. It is in `%LOCALAPPDATA%\Programs\Bitstream` after the Windows
+installer and in `Bitstream.app/Contents/MacOS` on a Mac; Scoop and Homebrew put it on the PATH. Everything the window
+can do has a command:
 
 ```bash
 bitstream-do state                                   # what plays, and how the player is set
@@ -142,6 +144,8 @@ and your folders are the library. Bitstream has one dark theme and speaks Englis
   `%APPDATA%\burakov\Bitstream\data` on Windows, `~/Library/Application Support/net.burakov.Bitstream` on macOS. About in
   Settings opens it.
 - `bitstream.log` in the same folder is rotated at 1 MB.
+- A data file that can't be read at start, damaged by a power cut for example, is kept beside it as
+  `<name>.damaged`, and the title says so, instead of being written over.
 - `plays.json` in the same folder keeps how many times each track played and when. It never leaves the computer unless
   you ask an AI agent about it, which then receives what it asked for.
 
@@ -192,6 +196,22 @@ report a security issue. Before you send a change, run `npm install` once and th
 formatting, the wording, Clippy's warnings, the licenses of the dependencies and the coverage of the tests, and builds a
 release binary. A debug build (`cargo run`) is a separate app, Bitstream-Dev, with its own data folder, so it never
 touches an installed Bitstream.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
+[SignPath Foundation](https://signpath.org).
+
+- Committers and reviewers: [Mykola Burakov](https://github.com/Nickbur)
+- Approvers: [Mykola Burakov](https://github.com/Nickbur)
+
+SignPath signs the Windows programs `bitstream.exe` and `bitstream-do.exe` and their installer `Bitstream-win-x64.exe`,
+built from the source code of this repository by [`release.yml`](.github/workflows/release.yml) on GitHub's servers. I
+approve each signing request by hand. The native libraries that ship beside them as files of their own, listed in
+[NATIVE-NOTICES](NATIVE-NOTICES), are other open source projects' and stay unsigned. A release signed this way says so
+on its release page.
+
+Privacy: Bitstream has no telemetry. What it sends over the network, and when, is listed under [Your data](#your-data).
 
 ## License
 

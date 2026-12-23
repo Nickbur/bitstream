@@ -1,7 +1,7 @@
 //! The player's settings, kept as `settings.json` in the data folder.
 //!
 //! A missing or unreadable file means the defaults: a settings file must never
-//! keep the player from starting. Every field has a default, so a file written
+//! keep the player from starting. An unreadable one is kept aside. Every field has a default, so a file written
 //! by an older version, or one a person edited by hand, still loads; values
 //! out of range are brought back into range.
 
@@ -105,8 +105,8 @@ pub struct Settings {
     /// General: the card near the tray when the track changes (spec 2, BS9,
     /// BS46).
     pub track_card: TrackCard,
-    /// General: the tray icon shows the spectrum while the window is hidden
-    /// or minimized (BS22).
+    /// General: the tray icon shows the spectrum while music plays, the
+    /// window open or not (BS22, BS47).
     pub tray_animation: bool,
     /// Playback: the output device by its cpal id; none follows the system
     /// default (spec 9).
@@ -140,7 +140,7 @@ pub struct Settings {
     pub show_equalizer: bool,
     pub show_playlist: bool,
     /// The playlist section's height in design units, stretched by its
-    /// bottom edge (spec 2).
+    /// bottom edge or the window's top edge (spec 2).
     pub playlist_height: f32,
     /// Settings, General: the guide AI agents read is in their folders
     /// (spec 8.1, BS64).
@@ -217,20 +217,8 @@ impl Settings {
     /// The settings in `path`, or the defaults when there are none yet or the
     /// file can't be read.
     pub fn load(path: &Path) -> Settings {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Settings::default(),
-            Err(e) => {
-                log::warn!("cannot read {}: {e}; using the defaults", path.display());
-                return Settings::default();
-            }
-        };
-        serde_json::from_str::<Settings>(&text)
-            .map(Settings::sanitized)
-            .unwrap_or_else(|e| {
-                log::warn!("cannot parse {}: {e}; using the defaults", path.display());
-                Settings::default()
-            })
+        crate::config::read_data(path, |text| serde_json::from_str::<Settings>(text))
+            .map_or_else(Settings::default, Settings::sanitized)
     }
 
     /// The settings with every value inside its range.
@@ -249,18 +237,15 @@ impl Settings {
             .window_position
             .filter(|(x, y)| x.is_finite() && y.is_finite());
         self.output_device = self.output_device.filter(|id| !id.is_empty());
+        self.hotkeys.drop_plain();
         self
     }
 
-    /// Write the settings through a temporary file, so a crash mid-write
-    /// leaves the previous file whole.
+    /// Write the settings so a crash mid-write leaves the previous file
+    /// whole.
     pub fn save(&self, path: &Path) -> Result<()> {
         let text = serde_json::to_string_pretty(self).context("serialize settings")?;
-        let temp = path.with_extension("json.tmp");
-        std::fs::write(&temp, text).with_context(|| format!("cannot write {}", temp.display()))?;
-        std::fs::rename(&temp, path)
-            .with_context(|| format!("cannot replace {}", path.display()))?;
-        Ok(())
+        crate::config::write_atomic(path, &text)
     }
 }
 
@@ -346,6 +331,36 @@ mod tests {
             None,
             "cleared stays cleared"
         );
+    }
+
+    #[test]
+    fn a_hand_written_hotkey_without_ctrl_alt_or_win_is_dropped() {
+        use crate::hotkeys::Action;
+        let dir = TempDir::new("plain-hotkey");
+        let path = dir.0.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"hotkeys": {"next": "KeyN", "stop": "shift+KeyS", "previous": "control+KeyB"}}"#,
+        )
+        .unwrap();
+        let hotkeys = Settings::load(&path).hotkeys;
+        assert_eq!(hotkeys.get(Action::Next), None, "spec 7");
+        assert_eq!(hotkeys.get(Action::Stop), None, "Shift alone is not enough");
+        assert!(hotkeys.get(Action::Previous).is_some());
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept_when_the_defaults_are_saved() {
+        let dir = TempDir::new("damaged");
+        let path = dir.0.join("settings.json");
+        let broken = r#"{"volume": 0.3, "scale": -1}"#;
+        std::fs::write(&path, broken).unwrap();
+        Settings::load(&path).save(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.0.join("settings.json.damaged")).unwrap(),
+            broken
+        );
+        assert!(!dir.0.join("settings.json.tmp").exists());
     }
 
     #[test]

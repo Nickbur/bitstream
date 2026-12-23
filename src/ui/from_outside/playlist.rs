@@ -2,8 +2,8 @@
 //! sorting, selecting and queueing tracks, playlist files, and the files on
 //! the disk (spec 6, 8.1).
 
-use super::{Reply, later};
-use crate::playlist::{Location, SortKey, listfile, scan};
+use super::{Reply, answers_of, later};
+use crate::playlist::{Entry, Location, SortKey, listfile, plan_reveal, scan};
 use crate::ui::Player;
 use crate::ui::playlist_ops::{AddReport, Insert};
 use commands::{Listing, Order, Removal, Selection, SortBy, Track, Which};
@@ -170,65 +170,29 @@ impl Player {
         slow: bool,
         cx: &mut Context<Self>,
     ) -> Result<Reply, String> {
-        let at = before.map(|track| self.find(track)).transpose()?;
-        let (mut streams, mut paths, mut missing) = (Vec::new(), Vec::new(), Vec::new());
-        for item in what {
-            match Location::parse(item) {
-                Location::Url(url) => streams.push(scan::stream(url, None)),
-                Location::File(path) if path.exists() => paths.push(path),
-                Location::File(_) => missing.push(item.clone()),
-            }
-        }
-        if streams.is_empty() && paths.is_empty() {
-            return Err(format!(
-                "Nothing to add: {} isn't there.",
-                missing.join(", ")
-            ));
-        }
-        let streams_added = self.playlist.add(streams, at);
-        let first_stream = streams_added
-            .first
-            .and_then(|index| self.playlist.get(index))
-            .map(crate::playlist::Entry::id);
-        self.refresh_view(cx);
-        self.playlist_changed();
-        let insert = match at {
-            Some(at) => Insert::Before(at + streams_added.added),
-            None if play && first_stream.is_none() => Insert::EndAndPlay,
-            None => Insert::End,
-        };
-        let (report, reports) = std::sync::mpsc::channel();
-        self.add_paths_telling(paths, insert, Some(report), slow, cx);
-        Ok(later(|told| {
+        // By id: the list may change while the disk is asked.
+        let before = before
+            .map(|track| {
+                self.find(track)
+                    .map(|index| self.playlist.entries()[index].id())
+            })
+            .transpose()?;
+        let what = what.to_vec();
+        let answers = answers_of(|told| {
             cx.spawn(async move |this, cx: &mut AsyncApp| {
-                let files = arrival(&reports, cx).await.unwrap_or_default();
-                let answer = this.update(cx, |this, cx| {
-                    let first = first_stream.or(files.first);
-                    if play
-                        && insert != Insert::EndAndPlay
-                        && let Some(index) = first.and_then(|id| this.playlist.index_of(id))
-                    {
-                        this.start(index, crate::playlist::Advance::User);
-                        cx.notify();
-                    }
-                    let mut told = json!({
-                        "added": streams_added.added + files.added,
-                        "already-there": streams_added.old.len() + files.already,
-                        "tracks": this.playlist.len(),
-                    });
-                    if !missing.is_empty() {
-                        told["not-found"] = missing.clone().into();
-                    }
-                    if play {
-                        told["playing"] = Value::Object(this.playing());
-                    }
-                    Answer::Done(told)
-                });
-                let _ = told
-                    .send(answer.unwrap_or_else(|_| Answer::Failed("The player closed.".into())));
+                // A drive that sleeps or a network share that is down can take
+                // seconds to say what is there.
+                let chosen = cx.background_spawn(async move { chosen(what) }).await;
+                let answer = add_chosen(this, chosen, before, play, slow, cx).await;
+                let _ = told.send(answer);
             })
             .detach();
-        }))
+        });
+        Ok(if play {
+            Reply::Played(answers)
+        } else {
+            Reply::Later(answers)
+        })
     }
 
     pub(super) fn remove_as_told(
@@ -256,18 +220,33 @@ impl Player {
                 self.edit_list(cx, |list| removed = list.remove_ids(&ids));
                 removed
             }
-            Removal::Missing => {
-                let mut removed = 0;
-                self.edit_list(cx, |list| {
-                    removed = list.remove_missing(|path| path.exists())
-                });
-                removed
-            }
+            Removal::Missing => return Ok(self.remove_missing_as_told(cx)),
         };
         cx.notify();
         Ok(Reply::Now(
             json!({ "removed": removed, "tracks": self.playlist.len() }),
         ))
+    }
+
+    fn remove_missing_as_told(&mut self, cx: &mut Context<Self>) -> Reply {
+        let (report, reports) = std::sync::mpsc::channel();
+        self.remove_missing(Some(report), cx);
+        later(|told| {
+            cx.spawn(async move |this, cx: &mut AsyncApp| {
+                let answer = match arrival(&reports, cx).await {
+                    Some(removed) => this
+                        .read_with(cx, |this, _| {
+                            Answer::Done(
+                                json!({ "removed": removed, "tracks": this.playlist.len() }),
+                            )
+                        })
+                        .unwrap_or_else(|_| Answer::Failed("The player closed.".into())),
+                    None => Answer::Failed("The player closed.".into()),
+                };
+                let _ = told.send(answer);
+            })
+            .detach();
+        })
     }
 
     pub(super) fn move_as_told(
@@ -339,6 +318,8 @@ impl Player {
             Selection::None => self.playlist.select_none(),
             Selection::Invert => self.playlist.invert_selection(&all),
         }
+        // Rows an open search hides stay unselected.
+        self.refresh_view(cx);
         cx.notify();
         Ok(Reply::Now(
             json!({ "selected": self.playlist.selected_count() }),
@@ -377,26 +358,26 @@ impl Player {
         file: &Path,
         cx: &mut Context<Self>,
     ) -> Result<Reply, String> {
-        if !file.is_file() {
-            return Err(format!("{} isn't there.", file.display()));
-        }
         if !matches!(extension(file).as_deref(), Some("m3u" | "m3u8" | "pls")) {
             return Err("Only M3U, M3U8 and PLS playlists open.".into());
         }
-        let (report, reports) = std::sync::mpsc::channel();
-        self.add_paths_telling(
-            vec![file.to_path_buf()],
-            Insert::Replace,
-            Some(report),
-            false,
-            cx,
-        );
+        let path = file.to_path_buf();
         Ok(later(|told| {
-            cx.spawn(async move |_, cx: &mut AsyncApp| {
+            cx.spawn(async move |this, cx: &mut AsyncApp| {
+                let asked = path.clone();
+                if !cx.background_spawn(async move { asked.is_file() }).await {
+                    let _ = told.send(Answer::Failed(format!("{} isn't there.", path.display())));
+                    return;
+                }
+                let (report, reports) = std::sync::mpsc::channel();
+                let began = this.update(cx, |this, cx| {
+                    this.add_paths_telling(vec![path], Insert::Replace, Some(report), false, cx);
+                });
                 let answer = match arrival(&reports, cx).await {
                     Some(AddReport { added, .. }) if added > 0 => {
                         Answer::Done(json!({ "tracks": added }))
                     }
+                    _ if began.is_err() => Answer::Failed("The player closed.".into()),
                     _ => Answer::Failed(
                         "There is no track in it that plays: the playlist stays as it was.".into(),
                     ),
@@ -415,19 +396,19 @@ impl Player {
         if !matches!(extension(file).as_deref(), Some("m3u" | "m3u8" | "pls")) {
             return Err("A playlist is saved as .m3u8, .m3u or .pls.".into());
         }
-        let there = file.exists();
-        if there && !crate::trash::recyclable(file) {
-            return Err(format!(
-                "{} is there already and can't go to the Recycle Bin. Name another file.",
-                file.display()
-            ));
-        }
         let items = listfile::items(self.playlist.entries());
         let count = self.playlist.len();
         let (path, to_bin) = (file.to_path_buf(), self.to_bin);
         Ok(later(|told| {
             cx.background_spawn(async move {
                 let answer = (|| {
+                    let there = path.exists();
+                    if there && !crate::trash::recyclable(&path) {
+                        return Err(format!(
+                            "{} is there already and can't go to the Recycle Bin. Name another file.",
+                            path.display()
+                        ));
+                    }
                     if there {
                         to_bin(std::slice::from_ref(&path)).map_err(|e| {
                             format!("{} couldn't go to the Recycle Bin: {e:#}", path.display())
@@ -508,20 +489,127 @@ impl Player {
         }))
     }
 
-    pub(super) fn reveal_as_told(&mut self, named: &[Which]) -> Result<Reply, String> {
+    pub(super) fn reveal_as_told(
+        &mut self,
+        named: &[Which],
+        cx: &mut Context<Self>,
+    ) -> Result<Reply, String> {
         let ids = self.find_ids(named)?;
-        let plan = self.playlist.reveal_plan_of(&ids, |path| path.exists());
-        if !plan.folders.is_empty() {
-            (self.reveal)(&plan.folders);
-        }
-        let folders: Vec<String> = plan
-            .folders
-            .iter()
-            .take(NAMED)
-            .map(|reveal| reveal.folder.to_string_lossy().into_owned())
-            .collect();
-        Ok(Reply::Now(json!({ "opened": folders, "gone": plan.gone })))
+        let files = self.playlist.files_of(&ids);
+        Ok(later(|told| {
+            cx.spawn(async move |this, cx: &mut AsyncApp| {
+                let plan = cx
+                    .background_spawn(async move { plan_reveal(&files, Path::exists) })
+                    .await;
+                let answer = this
+                    .update(cx, |this, _| {
+                        if !plan.folders.is_empty() {
+                            (this.reveal)(&plan.folders);
+                        }
+                        let folders: Vec<String> = plan
+                            .folders
+                            .iter()
+                            .take(NAMED)
+                            .map(|reveal| reveal.folder.to_string_lossy().into_owned())
+                            .collect();
+                        Answer::Done(json!({ "opened": folders, "gone": plan.gone }))
+                    })
+                    .unwrap_or_else(|_| Answer::Failed("The player closed.".into()));
+                let _ = told.send(answer);
+            })
+            .detach();
+        }))
     }
+}
+
+/// What "add" names, told apart by asking the disk.
+struct Chosen {
+    streams: Vec<Entry>,
+    paths: Vec<PathBuf>,
+    missing: Vec<String>,
+}
+
+fn chosen(what: Vec<String>) -> Chosen {
+    let mut chosen = Chosen {
+        streams: Vec::new(),
+        paths: Vec::new(),
+        missing: Vec::new(),
+    };
+    for item in what {
+        match Location::parse(&item) {
+            Location::Url(url) => chosen.streams.push(scan::stream(url, None)),
+            Location::File(path) if path.exists() => chosen.paths.push(path),
+            Location::File(_) => chosen.missing.push(item),
+        }
+    }
+    chosen
+}
+
+/// Put what was chosen into the list, before the track `before` when it is
+/// still there, and tell what came of it. With `play` the first of them
+/// starts; how it plays is added once the engine has opened it.
+async fn add_chosen(
+    this: WeakEntity<Player>,
+    chosen: Chosen,
+    before: Option<u64>,
+    play: bool,
+    slow: bool,
+    cx: &mut AsyncApp,
+) -> Answer {
+    let closed = || Answer::Failed("The player closed.".into());
+    let Chosen {
+        streams,
+        paths,
+        missing,
+    } = chosen;
+    if streams.is_empty() && paths.is_empty() {
+        return Answer::Failed(format!(
+            "Nothing to add: {} isn't there.",
+            missing.join(", ")
+        ));
+    }
+    let began = this.update(cx, |this, cx| {
+        let at = before.and_then(|id| this.playlist.index_of(id));
+        let added = this.playlist.add(streams, at);
+        let first = added
+            .first
+            .and_then(|index| this.playlist.get(index))
+            .map(Entry::id);
+        this.refresh_view(cx);
+        this.playlist_changed();
+        let insert = match at {
+            Some(at) => Insert::Before(at + added.added),
+            None if play && first.is_none() => Insert::EndAndPlay,
+            None => Insert::End,
+        };
+        let (report, reports) = std::sync::mpsc::channel();
+        this.add_paths_telling(paths, insert, Some(report), slow, cx);
+        (added, first, insert, reports)
+    });
+    let Ok((streams_added, first_stream, insert, reports)) = began else {
+        return closed();
+    };
+    let files = arrival(&reports, cx).await.unwrap_or_default();
+    this.update(cx, |this, cx| {
+        let first = first_stream.or(files.first);
+        if play
+            && insert != Insert::EndAndPlay
+            && let Some(index) = first.and_then(|id| this.playlist.index_of(id))
+        {
+            this.start(index, crate::playlist::Advance::User);
+            cx.notify();
+        }
+        let mut told = json!({
+            "added": streams_added.added + files.added,
+            "already-there": streams_added.old.len() + files.already,
+            "tracks": this.playlist.len(),
+        });
+        if !missing.is_empty() {
+            told["not-found"] = missing.into();
+        }
+        Answer::Done(told)
+    })
+    .unwrap_or_else(|_| closed())
 }
 
 fn extension(file: &Path) -> Option<String> {

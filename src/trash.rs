@@ -44,21 +44,35 @@ pub fn detail(files: usize) -> String {
     )
 }
 
-/// The notice when the move didn't happen.
-pub fn failed(why: &anyhow::Error) -> String {
-    format!(
-        "Couldn't move the files to {}: {why:#}. The playlist keeps them",
-        place()
-    )
+/// The notice when the move failed, after `moved` of the files had gone.
+pub fn failed(why: &anyhow::Error, moved: usize) -> String {
+    let place = place();
+    match moved {
+        0 => format!("Couldn't move the files to {place}: {why:#}. The playlist keeps them"),
+        1 => format!(
+            "Couldn't move all the files to {place}: {why:#}. 1 file went there and left \
+             the playlist"
+        ),
+        moved => format!(
+            "Couldn't move all the files to {place}: {why:#}. {moved} files went there and \
+             left the playlist"
+        ),
+    }
 }
 
 /// The file list as SHFileOperation takes it: each path ends with a NUL, and
-/// one more NUL ends the list.
+/// one more NUL ends the list. A path from a playlist file can carry "/",
+/// which the shell doesn't take reliably, so it gets "\" (as `reveal` does).
 #[cfg(any(windows, test))]
 fn shell_list(files: &[PathBuf]) -> Vec<u16> {
     let mut list = Vec::new();
     for file in files {
-        list.extend(file.as_os_str().to_string_lossy().encode_utf16());
+        list.extend(
+            file.as_os_str()
+                .to_string_lossy()
+                .replace('/', "\\")
+                .encode_utf16(),
+        );
         list.push(0);
     }
     list.push(0);
@@ -174,7 +188,10 @@ mod tests {
         assert!(detail(1).ends_with("can bring it back."));
         assert!(detail(3).starts_with("They leave the playlist too"));
         assert!(detail(3).ends_with("can bring them back."));
-        assert!(failed(&anyhow::anyhow!("access denied")).contains("access denied"));
+        let why = anyhow::anyhow!("access denied");
+        assert!(failed(&why, 0).contains("access denied. The playlist keeps them"));
+        assert!(failed(&why, 1).contains("1 file went there"));
+        assert!(failed(&why, 2).contains("2 files went there"));
     }
 
     #[test]
@@ -188,5 +205,8 @@ mod tests {
             .collect();
         assert_eq!(list, text);
         assert_eq!(shell_list(&[]), [0]);
+        let from_a_playlist = shell_list(&[PathBuf::from("D:/Music/sub/a.mp3")]);
+        let shell: Vec<u16> = r"D:\Music\sub\a.mp3".encode_utf16().chain([0, 0]).collect();
+        assert_eq!(from_a_playlist, shell, "the shell gets backslashes");
     }
 }

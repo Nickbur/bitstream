@@ -698,6 +698,45 @@ fn an_unreachable_station_says_so() {
     assert_eq!(result.err(), Some(LoadError::Unreachable));
 }
 
+/// Two tracks chosen one after the other while the first is a station that
+/// never answers: the decoder doesn't sit out the connection's timeout
+/// before it opens the second (a double click on one station, then on
+/// another, while the first connects).
+#[test]
+fn a_track_chosen_while_a_station_connects_does_not_wait_for_it() {
+    let silent = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = silent.local_addr().unwrap().port();
+    // Takes the connection and says nothing.
+    std::thread::spawn(move || {
+        let held: Vec<_> = silent.incoming().take(2).collect();
+        std::thread::sleep(Duration::from_secs(15));
+        drop(held);
+    });
+    let engine = Engine::start(0., 0., None);
+    let station = Track {
+        input: Input::Stream(format!("http://127.0.0.1:{port}/live")),
+        range: Range::default(),
+        token: 1,
+    };
+    let wav = test_wav(8_000, 1, 0.5);
+    let begun = Instant::now();
+    engine.load(station, false);
+    engine.load(track(&wav, 0., None, 2), false);
+    let events = wait_for(&engine, |events, _| {
+        events.iter().any(|event| matches!(event, Event::Loaded(_)))
+    });
+    let _ = std::fs::remove_file(&wav);
+    assert!(
+        events.iter().any(|event| matches!(event, Event::Loaded(_))),
+        "{events:?}"
+    );
+    assert!(
+        begun.elapsed() < Duration::from_secs(3),
+        "waited {:?} for the station",
+        begun.elapsed()
+    );
+}
+
 /// The whole engine on the machine's real output, when it has one: a
 /// short file loads, plays to its end and reports it. Without a device (a
 /// build server) it still loads and reports a missing file.
@@ -877,6 +916,108 @@ fn a_device_switch_after_the_decoder_reached_the_end_keeps_the_tail() {
     }
 }
 
+/// Waits until the track sits at `secs`: by then a 0.6 s track is decoded
+/// to its end and its tail waits in the buffer.
+fn wait_until_position(engine: &Engine, secs: f64) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine.position() < secs && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A seek in the last moments of the last track, after the decoder has let
+/// the track go: it plays from there to its end and stops, instead of
+/// standing still as playing.
+#[test]
+fn a_seek_after_the_decoder_reached_the_end_plays_out_and_stops() {
+    let _device = fixtures::device();
+    let engine = Engine::start(0., 0., None);
+    let wav = test_wav(8_000, 1, 0.6);
+    engine.load(track(&wav, 0., None, 1), true);
+    let events = wait_for(&engine, |events, _| !events.is_empty());
+    assert!(matches!(events[..], [Event::Loaded(_)]), "{events:?}");
+    wait_until_position(&engine, 0.45);
+    engine.seek(0.5);
+    let events = wait_for(&engine, |events, _| events.contains(&Event::Finished));
+    let _ = std::fs::remove_file(&wav);
+    if engine.output_rate() > 0 {
+        assert!(events.contains(&Event::Finished), "{events:?}");
+        assert_eq!(engine.status(), Status::Stopped);
+    }
+}
+
+/// Paused after the decoder let the track go: Play still plays the rest and
+/// the end is reported.
+#[test]
+fn play_after_a_pause_in_the_last_moments_plays_the_rest() {
+    let _device = fixtures::device();
+    let engine = Engine::start(0., 0., None);
+    let wav = test_wav(8_000, 1, 0.6);
+    engine.load(track(&wav, 0., None, 1), true);
+    let events = wait_for(&engine, |events, _| !events.is_empty());
+    assert!(matches!(events[..], [Event::Loaded(_)]), "{events:?}");
+    wait_until_position(&engine, 0.45);
+    engine.pause();
+    std::thread::sleep(Duration::from_millis(100));
+    engine.play();
+    let events = wait_for(&engine, |events, _| events.contains(&Event::Finished));
+    let _ = std::fs::remove_file(&wav);
+    if engine.output_rate() > 0 {
+        assert!(events.contains(&Event::Finished), "{events:?}");
+        assert!(
+            engine.position() >= 0.57,
+            "the tail played: {}",
+            engine.position()
+        );
+    }
+}
+
+/// A player that only waits holds no device, since an open output keeps the
+/// system from sleeping: nothing is open before the first Play, and a
+/// paused track lets the device go after a while. Play opens it again and
+/// the track goes on from where it stood.
+#[test]
+fn the_output_is_let_go_while_nothing_plays_and_comes_back_at_play() {
+    let _device = fixtures::device();
+    let engine = Engine::start(0., 0., None);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!engine.holds_output(), "nothing has played yet");
+    let wav = test_wav(8_000, 1, 1.0);
+    engine.load(track(&wav, 0., None, 1), true);
+    let events = wait_for(&engine, |events, _| !events.is_empty());
+    assert!(matches!(events[..], [Event::Loaded(_)]), "{events:?}");
+    if engine.output_rate() == 0 {
+        // No device here (a build server): nothing to hold or let go.
+        let _ = std::fs::remove_file(&wav);
+        return;
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    engine.pause();
+    std::thread::sleep(Duration::from_millis(100));
+    let at = engine.position();
+    assert!(engine.holds_output(), "held for a short pause");
+    let deadline = Instant::now() + RELEASE_AFTER + Duration::from_secs(1);
+    while engine.holds_output() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!engine.holds_output(), "let go while paused");
+    assert!(
+        (engine.position() - at).abs() < 1e-9,
+        "paused: no time passes"
+    );
+    let resumed = Instant::now();
+    engine.play();
+    let events = wait_for(&engine, |events, _| events.contains(&Event::Finished));
+    let _ = std::fs::remove_file(&wav);
+    assert!(events.contains(&Event::Finished), "{events:?}");
+    let left = 1.0 - at;
+    let took = resumed.elapsed().as_secs_f64();
+    assert!(
+        (left - 0.1..left + 0.6).contains(&took),
+        "went on from {at} s: {took} s for the {left} s left"
+    );
+}
+
 /// A station through the whole engine: it loads with its name, its title
 /// reaches the window, and Stop lets it go. A station decodes on a machine
 /// with an audio output; on a build server without one the title never
@@ -945,6 +1086,21 @@ fn replaygain_tags_are_read_from_every_kind_of_file() {
         assert_eq!(loudness.track, track, "{name}");
         assert_eq!(loudness.album, album, "{name}");
     }
+
+    // MP3Gain and foobar2000 write an APEv2 tag at the end of an MP3.
+    let mp3 = encode("rg-ape.mp3", tone(44_100, 0.5), &["-c:a", "libmp3lame"]);
+    let mut ape = lofty::ape::ApeTag::new();
+    for (name, value) in [
+        ("REPLAYGAIN_TRACK_GAIN", "-6.02 dB"),
+        ("REPLAYGAIN_TRACK_PEAK", "0.500000"),
+    ] {
+        ape.insert(
+            lofty::ape::ApeItem::new(name.into(), lofty::tag::ItemValue::Text(value.into()))
+                .unwrap(),
+        );
+    }
+    ape.save_to_path(&mp3, WriteOptions::default()).unwrap();
+    assert_eq!(loudness_of(&file(&mp3)).track, track, "rg-ape.mp3");
 
     let m4a = encode("rg.m4a", tone(44_100, 0.5), &["-c:a", "aac"]);
     let mut ilst = Ilst::default();

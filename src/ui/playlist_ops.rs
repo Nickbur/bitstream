@@ -3,15 +3,19 @@
 //! search, address and preset-name rows; the queue; dragging rows; and
 //! saving the list between launches.
 
+use super::confirm;
+use super::tag_window::Field;
 use super::theme::{ACCENT, ACCENT_FG, hsla};
-use super::{Adding, Bar, Player};
+use super::{Adding, Bar, PendingTags, Player};
 use crate::playlist::scan::{self, Progress};
 use crate::playlist::{
-    Added, Advance, CopyText, Deletion, Entry, Location, Playlist, SortKey, listfile, store,
+    Added, Advance, CopyText, Deletion, Entry, Location, Playlist, RevealPlan, SortKey, listfile,
+    plan_reveal, store,
 };
 use crate::window_frame::Opening;
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::*;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -22,6 +26,22 @@ const SAVE_DELAY: Duration = Duration::from_secs(1);
 /// How many files `fill_about` reads before it puts what they say into the
 /// list.
 const ABOUT_AT_ONCE: usize = 100;
+/// How often a waiting tag edit is tried on a file in use before it is given
+/// up: the pauses double, half a minute in all.
+const TAG_TRIES: u32 = 6;
+
+/// `later` goes over `earlier`: what it sets or clears wins.
+fn overlay(earlier: &mut crate::tags::Edit, later: &crate::tags::Edit) {
+    for field in Field::ALL
+        .into_iter()
+        .filter(|field| field.is_changed_by(later))
+    {
+        field.copy_change(later, earlier);
+    }
+    if later.cover != crate::tags::CoverChange::Keep {
+        earlier.cover = later.cover.clone();
+    }
+}
 
 /// Where added tracks go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,9 +277,7 @@ impl Player {
             RemoveUnselected => self.edit_list(cx, |list| {
                 list.remove_unselected();
             }),
-            RemoveMissing => self.edit_list(cx, |list| {
-                list.remove_missing(|path| path.exists());
-            }),
+            RemoveMissing => self.remove_missing(None, cx),
             Clear => self.edit_list(cx, |list| {
                 list.clear();
             }),
@@ -284,17 +302,63 @@ impl Player {
                 let text = self.playlist.copy_text(what);
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
-            ShowInFiles => self.show_in_files(),
+            ShowInFiles => self.show_in_files(cx),
             DeleteFromDisk => self.confirm_delete(window, cx),
         }
         cx.notify();
     }
 
+    /// Take the tracks whose file is gone out of the list; `told` hears how
+    /// many went. The disk is asked off the window's thread: a drive that
+    /// sleeps or a network share that is down can take seconds to answer.
+    pub(crate) fn remove_missing(&mut self, told: Option<Sender<usize>>, cx: &mut Context<Self>) {
+        let every: Vec<PathBuf> = self
+            .playlist
+            .entries()
+            .iter()
+            .filter_map(|entry| entry.location.file().map(Path::to_path_buf))
+            .collect();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let gone = cx
+                .background_spawn(async move {
+                    every
+                        .into_iter()
+                        .filter(|file| !file.exists())
+                        .collect::<HashSet<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let mut removed = 0;
+                this.edit_list(cx, |list| {
+                    removed = list.remove_missing(|path| !gone.contains(path));
+                });
+                cx.notify();
+                if let Some(told) = told {
+                    let _ = told.send(removed);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Show in Explorer: each folder of the selected tracks opens once with
     /// its files selected; tracks whose file and folder are gone are named
     /// (spec 6, Row menu).
-    fn show_in_files(&mut self) {
-        let plan = self.playlist.reveal_plan(|path| path.exists());
+    fn show_in_files(&mut self, cx: &mut Context<Self>) {
+        let files = self.playlist.selected_files();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let plan = cx
+                .background_spawn(async move { plan_reveal(&files, Path::exists) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.open_revealed(&plan);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_revealed(&mut self, plan: &RevealPlan) {
         if !plan.folders.is_empty() {
             (self.reveal)(&plan.folders);
         }
@@ -309,26 +373,29 @@ impl Player {
     }
 
     /// Delete from disk, once the user agrees to the question that names how
-    /// many files go (spec 6, BS32).
+    /// many files go (spec 6, BS32). It is asked over the playlist.
     fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let deletion = self.playlist.deletion();
-        if deletion.ids.is_empty() {
+        if deletion.ids.is_empty() || self.question.is_some() {
             return;
         }
+        self.show_playlist(window, cx);
         let (question, go) = crate::trash::question(deletion.files.len());
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &question,
-            Some(&crate::trash::detail(deletion.files.len())),
+        self.question = Some(confirm::ask(
+            self.scale(),
+            question,
+            crate::trash::detail(deletion.files.len()),
             &[go, "Cancel"],
+            window,
             cx,
-        );
-        cx.spawn(async move |this, cx: &mut AsyncApp| {
-            if answer.await == Ok(0) {
-                let _ = this.update(cx, |this, cx| this.delete_from_disk(deletion, None, cx));
-            }
-        })
-        .detach();
+            move |this: &mut Player, answer, _, cx| {
+                this.question = None;
+                if answer == 0 {
+                    this.delete_from_disk(deletion, None, cx);
+                }
+                cx.notify();
+            },
+        ));
     }
 
     /// Move the files to the bin and take their rows out of the list. A
@@ -346,25 +413,47 @@ impl Player {
             .is_some_and(|track| deletion.ids.contains(&track.id));
         if playing {
             self.stop(cx);
+            // A stopped track keeps its file open to play again, and Windows
+            // doesn't move an open file.
+            self.engine.release();
         }
+        // A folder a row happens to name is never moved, only the row.
         let files: Vec<PathBuf> = deletion
             .files
             .into_iter()
-            .filter(|file| file.exists())
+            .filter(|file| file.is_file())
             .collect();
+        self.binning.extend(files.iter().cloned());
+        // The same for one opened ahead of its turn.
+        let ahead = self.next_sent.clone();
+        if !playing {
+            self.sync_next();
+        }
+        let let_go = playing || ahead != self.next_sent;
         let ids = deletion.ids;
+        let binned = files.clone();
         let to_bin = self.to_bin;
         cx.spawn(async move |this, cx: &mut AsyncApp| {
-            let moved = cx
+            let (moved, gone) = cx
                 .background_spawn(async move {
-                    // The engine lets the stopped file go after its fade.
-                    if playing {
+                    // The engine lets a file go after the fade.
+                    if let_go {
                         std::thread::sleep(Duration::from_millis(400));
                     }
-                    to_bin(&files)
+                    let moved = to_bin(&files);
+                    // A failure part way leaves some of the files moved.
+                    let gone: HashSet<PathBuf> = match &moved {
+                        Ok(()) => HashSet::new(),
+                        Err(_) => files
+                            .into_iter()
+                            .filter(|file| matches!(file.try_exists(), Ok(false)))
+                            .collect(),
+                    };
+                    (moved, gone)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.binning.retain(|file| !binned.contains(file));
                 let outcome = match moved {
                     Ok(()) => {
                         let mut removed = 0;
@@ -373,7 +462,25 @@ impl Player {
                     }
                     Err(error) => {
                         log::warn!("cannot move files to the bin: {error:#}");
-                        let line = crate::trash::failed(&error);
+                        let left: Vec<u64> = this
+                            .playlist
+                            .entries()
+                            .iter()
+                            .filter(|entry| ids.contains(&entry.id()))
+                            .filter(|entry| {
+                                entry
+                                    .location
+                                    .file()
+                                    .is_some_and(|file| gone.contains(file))
+                            })
+                            .map(Entry::id)
+                            .collect();
+                        if !left.is_empty() {
+                            this.edit_list(cx, |list| {
+                                list.remove_ids(&left);
+                            });
+                        }
+                        let line = crate::trash::failed(&error, gone.len());
                         this.show_notice(line.clone());
                         cx.notify();
                         Err(line)
@@ -401,6 +508,7 @@ impl Player {
             _ => String::new(),
         };
         self.view = self.playlist.view(&query);
+        self.playlist.keep_selection_in(&self.view);
     }
 
     pub(crate) fn playlist_changed(&mut self) {
@@ -427,22 +535,35 @@ impl Player {
                 return;
             }
         };
+        let writer = self.playlist_writer.clone();
+        let number = writer.number();
         let path = self.playlist_path.clone();
-        cx.background_spawn(async move {
-            if let Err(e) = store::write(&path, &json) {
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let written = cx
+                .background_spawn(async move { writer.write(number, &path, &json) })
+                .await;
+            if let Err(e) = written {
                 log::warn!("cannot save the playlist: {e:#}");
+                // Tried again after the usual delay.
+                let _ = this.update(cx, |this, _| this.playlist_changed());
             }
         })
         .detach();
     }
 
-    /// Write the playlist now, as the player quits.
+    /// Write the playlist now, as the player quits, unless the newest list is
+    /// on the disk already.
     pub(crate) fn save_playlist_now(&mut self) {
-        if self.playlist_changed.take().is_none() {
+        let changed = self.playlist_changed.take().is_some() | self.playlist.take_round_change();
+        if !changed && !self.playlist_writer.behind() {
             return;
         }
-        let result = store::to_json(self.playlist.entries(), &self.playlist.round())
-            .and_then(|json| store::write(&self.playlist_path, &json));
+        let number = self.playlist_writer.number();
+        let result =
+            store::to_json(self.playlist.entries(), &self.playlist.round()).and_then(|json| {
+                self.playlist_writer
+                    .write(number, &self.playlist_path, &json)
+            });
         if let Err(e) = result {
             log::warn!("cannot save the playlist: {e:#}");
         }
@@ -482,10 +603,15 @@ impl Player {
             progress,
             since: Instant::now(),
         });
-        let folder = matches!(paths.as_slice(), [path] if path.is_dir());
-        let chosen = (paths.clone(), folder);
+        let chosen = paths.clone();
         let (sender, receiver) = std::sync::mpsc::channel::<Option<Vec<Entry>>>();
         cx.spawn(async move |this, cx: &mut AsyncApp| {
+            // Asked off the window's thread, as the walk is.
+            let one = chosen.clone();
+            let folder = cx
+                .background_spawn(async move { matches!(one.as_slice(), [path] if path.is_dir()) })
+                .await;
+            let chosen = (chosen, folder);
             let walker = cx.background_spawn(async move {
                 scan::walk(paths, &mut |portion| {
                     let _ = sender.send(Some(portion));
@@ -698,7 +824,7 @@ impl Player {
         match self.plays.to_json() {
             Ok(json) => cx
                 .background_spawn(async move {
-                    if let Err(e) = store::write(&path, &json) {
+                    if let Err(e) = crate::config::write_atomic(&path, &json) {
                         log::warn!("cannot save the plays: {e:#}");
                     }
                 })
@@ -755,6 +881,14 @@ impl Player {
                 .and_then(|index| self.playlist.get(index))
             && !entry.unread
         {
+            // A file of several songs that started unread is its first song
+            // now: resume and the play count go by the row's key.
+            if track.song != entry.song {
+                track.song = entry.song;
+                if let Some(listening) = &mut self.listening {
+                    listening.key = entry.key();
+                }
+            }
             track.meta.title = entry.meta.title.clone();
             track.meta.artist = entry.meta.artist.clone();
             track.meta.album = entry.meta.album.clone();
@@ -951,7 +1085,8 @@ impl Player {
         }
         let player = cx.entity();
         let display = window.display(cx).map(|display| display.id());
-        let size = super::tag_window::window_size(self.settings.scale);
+        let room = super::settings_window::work_area(window, cx);
+        let size = super::tag_window::window_size(self.settings.scale, room);
         let opening = Opening::centered(display, size, cx);
         let options = WindowOptions {
             window_bounds: Some(opening.bounds),
@@ -980,15 +1115,55 @@ impl Player {
     }
 
     /// Edits of files the player holds open: kept to be written when it lets
-    /// them go (spec 6.1, BS45).
+    /// them go (spec 6.1, BS45). One waits for each file: a later edit goes
+    /// over the earlier one.
     pub(crate) fn queue_tags(&mut self, items: Vec<(u64, PathBuf, crate::tags::Edit)>) {
-        self.pending_tags.extend(items);
+        for (id, path, edit) in items {
+            match self.pending_tags.iter_mut().find(|one| one.path == path) {
+                Some(waiting) => {
+                    overlay(&mut waiting.edit, &edit);
+                    waiting.id = id;
+                    waiting.tries = 0;
+                    waiting.not_before = None;
+                }
+                None => self.pending_tags.push(PendingTags {
+                    id,
+                    path,
+                    edit,
+                    tries: 0,
+                    not_before: None,
+                }),
+            }
+        }
         self.tags_retry_at = None;
     }
 
+    /// Whether the engine has the file open: the track it is on, or the one
+    /// it opened ahead.
+    fn holds_file(&self, path: &Path) -> bool {
+        use crate::audio::Input;
+        let current = self
+            .track
+            .as_ref()
+            .is_some_and(|track| track.location.file() == Some(path));
+        let next = self.next_sent.as_ref().and_then(Option::as_ref);
+        current
+            || next.is_some_and(|track| {
+                matches!(&track.input, Input::File(file) | Input::Song(file, _) if file == path)
+            })
+    }
+
+    /// A write refused because the file is in use waits, when it is the
+    /// player that uses it.
+    pub(crate) fn wait_if_held(&self, path: &Path, result: &mut Result<(), crate::tags::Error>) {
+        if matches!(result, Err(crate::tags::Error::InUse)) && self.holds_file(path) {
+            *result = Err(crate::tags::Error::Busy);
+        }
+    }
+
     /// Write the waiting edits of files that are no longer playing: after a
-    /// track change, Stop or the end of the list. A file the engine still
-    /// holds stays waiting for the next look.
+    /// track change, Stop or the end of the list. A file still in use is
+    /// tried again after longer and longer pauses, then given up.
     pub(crate) fn retry_pending_tags(&mut self, cx: &mut Context<Self>) {
         if self.pending_tags.is_empty() {
             return;
@@ -998,19 +1173,17 @@ impl Player {
             return;
         }
         self.tags_retry_at = Some(now + Duration::from_secs(1));
-        let playing = self
-            .track
-            .as_ref()
-            .filter(|_| self.engine.status() != crate::audio::Status::Stopped)
-            .map(|track| track.id);
+        let stopped = self.engine.status() == crate::audio::Status::Stopped;
         let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_tags)
             .into_iter()
-            .partition(|(id, _, _)| Some(*id) != playing);
+            .partition(|one| {
+                (stopped || !self.holds_file(&one.path))
+                    && one.not_before.is_none_or(|at| at <= now)
+            });
         self.pending_tags = waiting;
         // A stopped track keeps its file open to play again: it is let go
         // for the write, and Play opens it afresh.
-        let stopped = self.track.as_ref().map(|track| track.id);
-        if ready.iter().any(|(id, _, _)| Some(*id) == stopped) {
+        if ready.iter().any(|one| self.holds_file(&one.path)) {
             self.engine.release();
         }
         if ready.is_empty() {
@@ -1022,9 +1195,9 @@ impl Player {
                 .background_spawn(async move {
                     ready
                         .into_iter()
-                        .map(|(id, path, edit)| {
-                            let result = writer(&path, &edit);
-                            (id, path, edit, result)
+                        .map(|one| {
+                            let result = writer(&one.path, &one.edit);
+                            (one, result)
                         })
                         .collect::<Vec<_>>()
                 })
@@ -1036,26 +1209,56 @@ impl Player {
 
     fn tags_retried(
         &mut self,
-        done: Vec<(
-            u64,
-            PathBuf,
-            crate::tags::Edit,
-            Result<(), crate::tags::Error>,
-        )>,
+        done: Vec<(PendingTags, Result<(), crate::tags::Error>)>,
         cx: &mut Context<Self>,
     ) {
+        use crate::tags::Error;
         let mut written = Vec::new();
-        for (id, path, edit, result) in done {
+        for (mut one, result) in done {
             match result {
-                Ok(()) => written.push(id),
-                Err(crate::tags::Error::Busy) => self.pending_tags.push((id, path, edit)),
-                Err(error) => {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    self.show_notice(format!("Couldn't save {name}: {error}"));
+                Ok(()) => written.push(one.id),
+                Err(Error::Busy | Error::InUse) => {
+                    // Playing it again is no failed try: the edit waits.
+                    let playing = self.engine.status() != crate::audio::Status::Stopped
+                        && self.holds_file(&one.path);
+                    if !playing {
+                        one.tries += 1;
+                        if one.tries >= TAG_TRIES {
+                            self.tags_not_saved(&one.path, &Error::InUse);
+                            continue;
+                        }
+                        let pause = Duration::from_secs(1 << (one.tries - 1));
+                        one.not_before = Some(Instant::now() + pause);
+                    }
+                    self.wait_again(one);
                 }
+                Err(error) => self.tags_not_saved(&one.path, &error),
             }
         }
         self.tags_written(&written, cx);
+    }
+
+    /// Put an edit back to wait. One that came for the same file while this
+    /// one was being written goes over it.
+    fn wait_again(&mut self, mut earlier: PendingTags) {
+        match self
+            .pending_tags
+            .iter_mut()
+            .find(|one| one.path == earlier.path)
+        {
+            Some(later) => {
+                overlay(&mut earlier.edit, &later.edit);
+                later.edit = earlier.edit;
+            }
+            None => self.pending_tags.push(earlier),
+        }
+    }
+
+    fn tags_not_saved(&mut self, path: &Path, error: &crate::tags::Error) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let line = error.line(&name);
+        log::warn!("{line}");
+        self.show_notice(line);
     }
 
     /// At Quit: the playing track is let go and the waiting edits are
@@ -1068,11 +1271,11 @@ impl Player {
         for _ in 0..8 {
             let writer = self.write_tags;
             self.pending_tags
-                .retain(|(_, path, edit)| match writer(path, edit) {
-                    Err(crate::tags::Error::Busy) => true,
+                .retain(|one| match writer(&one.path, &one.edit) {
+                    Err(crate::tags::Error::Busy | crate::tags::Error::InUse) => true,
                     Ok(()) => false,
                     Err(error) => {
-                        log::warn!("cannot save the tags of {}: {error}", path.display());
+                        log::warn!("cannot save the tags of {}: {error}", one.path.display());
                         false
                     }
                 });

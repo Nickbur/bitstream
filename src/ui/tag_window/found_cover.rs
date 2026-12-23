@@ -5,9 +5,11 @@
 //! there is one already.
 
 use super::{CoverView, TagWindow};
+use crate::lookup;
 use crate::lookup::covers::{self, Cover, Error};
 use crate::lookup::musicbrainz::Candidate;
 use crate::tags::{self, CoverChange};
+use crate::ui::picture::{self, Picture};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::*;
 use std::collections::HashMap;
@@ -18,6 +20,10 @@ use super::super::widgets::{button, checkbox};
 
 /// The side of a found cover offered beside the track's own.
 const OFFER_SIDE: f32 = 84.;
+
+/// What a load brings back: the cover and its small picture, decoded on the
+/// way, off the window's thread.
+type Answer = Result<Option<(Arc<Cover>, Option<Picture>)>, Error>;
 
 /// What is known of the cover of a match's release.
 #[derive(Clone, Default)]
@@ -30,7 +36,7 @@ pub(super) enum FoundCover {
     Ready {
         cover: Arc<Cover>,
         /// The small picture, as the window draws it.
-        small: Option<Arc<Image>>,
+        small: Option<Picture>,
     },
     /// The archive has none for the release.
     Missing,
@@ -41,13 +47,11 @@ pub(super) enum FoundCover {
 }
 
 impl FoundCover {
-    fn from_answer(release: &str, answer: Result<Option<Arc<Cover>>, Error>) -> FoundCover {
+    fn from_answer(release: &str, answer: Answer) -> FoundCover {
         match answer {
-            Ok(Some(cover)) => FoundCover::Ready {
-                small: crate::ui::card::cover_image(cover.small.clone()),
-                cover,
-            },
+            Ok(Some((cover, small))) => FoundCover::Ready { cover, small },
             Ok(None) => FoundCover::Missing,
+            Err(Error::Cancelled) => FoundCover::Unasked,
             Err(error) => FoundCover::Failed {
                 release: release.to_string(),
                 why: error.to_string(),
@@ -114,6 +118,20 @@ impl Covers {
     pub fn let_go(&mut self) {
         self.before = None;
     }
+
+    /// No match's cover stands in the window any more.
+    pub fn forget(&mut self) {
+        self.found = FoundCover::Unasked;
+        self.before = None;
+    }
+
+    #[cfg(test)]
+    pub fn picture(&self) -> Option<Picture> {
+        match &self.found {
+            FoundCover::Ready { small, .. } => small.clone(),
+            _ => None,
+        }
+    }
 }
 
 /// What stands beside the track's cover.
@@ -124,7 +142,7 @@ enum Beside {
     Filled,
     /// The found cover is another one than the track has.
     Offer {
-        small: Option<Arc<Image>>,
+        small: Option<Picture>,
         ticked: bool,
     },
     Failed(String),
@@ -156,9 +174,10 @@ impl TagWindow {
         self.load_covers(cx);
     }
 
-    /// The found cover goes into an empty place at once.
+    /// The found cover goes into an empty place at once, but not into one
+    /// emptied by hand.
     fn fill_cover(&mut self, cx: &mut Context<Self>) {
-        if self.cover_view() == CoverView::None {
+        if self.cover_change == CoverChange::Keep && self.cover_view() == CoverView::None {
             self.use_found_cover(true, cx);
         }
     }
@@ -168,12 +187,14 @@ impl TagWindow {
         if !on {
             if let Some(before) = self.covers.before.take() {
                 self.cover_change = before;
+                self.cover_changed(cx);
             }
         } else if self.covers.before.is_none()
             && let FoundCover::Ready { cover, .. } = &self.covers.found
         {
             let taken = CoverChange::Replace(cover.jpeg.clone());
             self.covers.before = Some(std::mem::replace(&mut self.cover_change, taken));
+            self.cover_changed(cx);
         }
         cx.notify();
     }
@@ -198,7 +219,7 @@ impl TagWindow {
             return;
         }
         self.covers.loading = true;
-        let pause = self.pacing.pause.clone();
+        let (pause, closed) = (self.pacing.pause.clone(), self.closed.clone());
         cx.spawn(
             async move |this: WeakEntity<TagWindow>, cx: &mut AsyncApp| {
                 loop {
@@ -211,9 +232,17 @@ impl TagWindow {
                         break;
                     };
                     let (client, pause, asked) = (client.clone(), pause.clone(), release.clone());
+                    let closed = closed.clone();
                     let answer = cx
                         .background_executor()
-                        .spawn(async move { covers::fetch(&*client, &asked, &*pause) })
+                        .spawn(async move {
+                            let wait = lookup::cancellable(&closed, &*pause);
+                            let found = covers::fetch(&*client, &asked, &closed, &wait)?;
+                            Ok(found.map(|cover| {
+                                let small = picture::decode(&cover.small, picture::LIST_PIXELS);
+                                (cover, small)
+                            }))
+                        })
                         .await;
                     let _ = this.update(cx, |this, cx| this.cover_arrived(&release, answer, cx));
                 }
@@ -224,14 +253,9 @@ impl TagWindow {
 
     /// The archive answered about `release`: everything that waits for its
     /// cover has it.
-    fn cover_arrived(
-        &mut self,
-        release: &str,
-        answer: Result<Option<Arc<Cover>>, Error>,
-        cx: &mut Context<Self>,
-    ) {
+    fn cover_arrived(&mut self, release: &str, answer: Answer, cx: &mut Context<Self>) {
         let arrived = FoundCover::from_answer(release, answer);
-        if !arrived.is_failed() {
+        if matches!(arrived, FoundCover::Ready { .. } | FoundCover::Missing) {
             self.covers
                 .known
                 .insert(release.to_string(), arrived.clone());
@@ -273,9 +297,7 @@ impl TagWindow {
                         Beside::Filled
                     }
                     Some(_) => offer(true),
-                    None if self.cover_view() == CoverView::One(cover.jpeg.clone()) => {
-                        Beside::Nothing
-                    }
+                    None if self.cover_view() == CoverView::One(&cover.jpeg) => Beside::Nothing,
                     None => offer(false),
                 }
             }

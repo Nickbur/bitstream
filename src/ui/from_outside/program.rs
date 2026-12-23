@@ -294,7 +294,13 @@ impl Player {
                         })?,
                 ),
             }),
-            "exclusive-mode" => Change::ExclusiveMode(on()?),
+            "exclusive-mode" => {
+                let wanted = on()?;
+                if wanted && !cfg!(windows) {
+                    return Err("Exclusive mode exists on Windows only.".into());
+                }
+                Change::ExclusiveMode(wanted)
+            }
             "replay-gain" => Change::ReplayGain(match value {
                 "off" => crate::settings::ReplayGain::Off,
                 "track" => crate::settings::ReplayGain::Track,
@@ -368,12 +374,7 @@ impl Player {
                     "folders": folders,
                 })));
             }
-            "default-player" => {
-                open_default_apps(cx);
-                return Ok(Reply::Now(
-                    json!({ "opened": "the system's page for the default player" }),
-                ));
-            }
+            "default-player" => return default_player(cx),
             hotkey => {
                 let action = hotkey_action(hotkey).ok_or_else(wrong)?;
                 let hotkey = if value == "none" {
@@ -474,24 +475,66 @@ impl Player {
         }))
     }
 
-    pub(super) fn update_as_told(&mut self, update: Update, cx: &mut Context<Self>) -> Reply {
+    /// A command from outside may not quit over text typed into File info:
+    /// nobody watches it go.
+    pub(super) fn may_quit(&self, cx: &App) -> Result<(), String> {
+        let unsaved = self
+            .tag_window
+            .as_ref()
+            .and_then(|(_, view)| view.upgrade())
+            .is_some_and(|view| view.read(cx).holds_unsaved());
+        if unsaved {
+            return Err("The player didn't quit: File info holds changes that aren't saved. Save or close them in that window, then try again.".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn update_as_told(
+        &mut self,
+        update: Update,
+        cx: &mut Context<Self>,
+    ) -> Result<Reply, String> {
+        if update == Update::Install {
+            // The installer quits the player.
+            self.may_quit(cx)?;
+        }
         let current = env!("CARGO_PKG_VERSION");
         let feed = self.update_feed.clone();
-        later(|told| {
-            cx.spawn(async move |_, cx: &mut AsyncApp| {
-                let checked: Result<(Option<String>, bool), String> = cx
+        Ok(later(|told| {
+            cx.spawn(async move |this, cx: &mut AsyncApp| {
+                let found: Result<_, String> = cx
                     .background_spawn(async move {
                         let found = crate::update::check(&feed, current)?;
-                        match (update, found) {
+                        Ok(match (update, found) {
                             (Update::Install, Some(available)) => {
                                 let bytes = crate::update::download(&available)?;
-                                crate::update::start_install(&available, bytes)?;
-                                Ok((Some(available.version), true))
+                                (Some(available.version.clone()), Some((available, bytes)))
                             }
-                            (_, found) => Ok((found.map(|available| available.version), false)),
-                        }
+                            (_, found) => (found.map(|available| available.version), None),
+                        })
                     })
                     .await;
+                let checked: Result<(Option<String>, bool), String> = match found {
+                    // Text may have been typed while the installer came down.
+                    Ok((version, Some((available, bytes)))) => {
+                        match this.read_with(cx, |this, cx| this.may_quit(cx)) {
+                            Ok(Ok(())) => {
+                                cx.background_spawn(async move {
+                                    crate::update::start_install(&available, bytes)?;
+                                    Ok((version, true))
+                                })
+                                .await
+                            }
+                            Ok(Err(why)) => {
+                                let _ = told.send(Answer::Failed(why));
+                                return;
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                    Ok((version, None)) => Ok((version, false)),
+                    Err(why) => Err(why),
+                };
                 let answer = match checked {
                     Ok((Some(version), true)) => Answer::Done(json!({
                         "version": current,
@@ -520,7 +563,7 @@ impl Player {
                 }
             })
             .detach();
-        })
+        }))
     }
 }
 
@@ -572,15 +615,22 @@ fn set_explorer_menu(_: bool) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn open_default_apps(cx: &mut App) {
+fn default_player(cx: &mut App) -> Result<Reply, String> {
     cx.open_url(&crate::associations::default_apps_page(
         crate::associations::is_registered(),
     ));
+    Ok(Reply::Now(
+        json!({ "opened": "the system's page for the default player" }),
+    ))
 }
 
-/// macOS has no such page: Finder's Get Info picks the app for a file type.
 #[cfg(not(windows))]
-fn open_default_apps(_: &mut App) {}
+fn default_player(_: &mut App) -> Result<Reply, String> {
+    Err(format!(
+        "Nothing was changed: macOS lets only you choose the default player, for each file type. {}",
+        crate::ui::settings_window::DEFAULT_PLAYER_IN_FINDER
+    ))
+}
 
 #[cfg(test)]
 mod tests {

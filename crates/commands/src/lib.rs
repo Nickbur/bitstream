@@ -85,7 +85,10 @@ pub const SETTINGS: [(&str, &str); 30] = [
     ("explorer-menu", "on | off (Windows only)"),
     ("update-check", ON_OFF),
     ("tell-ai-agents", ON_OFF),
-    ("default-player", "(no value: opens the system's page)"),
+    (
+        "default-player",
+        "(no value: opens the system's page; on a Mac says how to do it in Finder)",
+    ),
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -338,6 +341,106 @@ impl Command {
                 | Command::SetTags(_)
                 | Command::FindInfo(_)
                 | Command::Update(_)
+                | Command::Remove(Removal::Missing)
         )
+    }
+
+    /// Why a command that arrived over the channel can't be taken: a number
+    /// the word reader never gives. The player counts from these and indexes
+    /// by them, so they are refused before it does.
+    pub fn fault(&self) -> Option<&'static str> {
+        let named = |track: &Track| *track != Track::Place(0);
+        let all = |tracks: &[Which]| {
+            tracks.iter().all(|which| match which {
+                Which::One(track) => named(track),
+                Which::Places(from, to) => 0 < *from && from <= to,
+                Which::Selected | Which::All => true,
+            })
+        };
+        let level = |db: &f32| (-12. ..=12.).contains(db);
+        let places = "Places in the playlist are counted from 1.";
+        let levels = "An equalizer level is from -12 to 12 dB, on bands 0 to 9.";
+        let fine = |ok: bool, why: &'static str| (!ok).then_some(why);
+        match self {
+            Command::Play(Some(track)) => fine(named(track), places),
+            Command::Seek(Seek::To(secs)) => fine(*secs >= 0., "A time to seek to isn't negative."),
+            Command::Volume(Volume::To(percent)) => {
+                fine(*percent <= 100, "The volume is from 0 to 100.")
+            }
+            Command::Volume(Volume::By(step)) => fine(
+                (-100..=100).contains(step),
+                "A volume step is from -100 to 100.",
+            ),
+            Command::Balance(side) => fine(
+                (-1. ..=1.).contains(side),
+                "The balance is from -1, left, to 1, right.",
+            ),
+            Command::List(listing) => fine(
+                listing.from > 0 && listing.count > 0,
+                "\"list\" counts from 1 and tells at least one track.",
+            ),
+            Command::Add { before, .. } => fine(before.iter().all(named), places),
+            Command::Remove(Removal::Tracks(tracks) | Removal::AllBut(tracks))
+            | Command::Select(Selection::Tracks(tracks))
+            | Command::Queue { tracks, .. }
+            | Command::DeleteFiles(tracks)
+            | Command::Reveal(tracks)
+            | Command::Tags { tracks, .. }
+            | Command::FindInfo(tracks)
+            | Command::Show(Some(Part::Info(tracks))) => fine(all(tracks), places),
+            Command::Move { tracks, before } => {
+                fine(all(tracks) && before.iter().all(named), places)
+            }
+            Command::SetTags(change) => fine(all(&change.tracks), places).or(fine(
+                change.found != Some(0),
+                "Candidates are counted from 1, as c1.",
+            )),
+            Command::Equalizer(Some(curve)) => fine(
+                match curve {
+                    Curve::On(_) | Curve::Auto(_) => true,
+                    Curve::Preamp(db) => level(db),
+                    Curve::Band(band, db) => *band < BANDS.len() && level(db),
+                    Curve::Bands(levels) => levels.iter().all(level),
+                },
+                levels,
+            ),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_the_words_never_give_are_refused_when_they_arrive_as_json() {
+        for sent in [
+            r#"{"play":{"place":0}}"#,
+            r#"{"list":{"search":null,"genre":null,"selected":false,"queued":false,"order":"list","from":0,"count":5}}"#,
+            r#"{"remove":{"tracks":[{"places":[0,2]}]}}"#,
+            r#"{"move":{"tracks":["all"],"before":{"place":0}}}"#,
+            r#"{"set-tags":{"tracks":["all"],"tags":[],"cover":null,"found":0,"replace":false}}"#,
+            r#"{"equalizer":{"band":[10,1.0]}}"#,
+            r#"{"volume":{"by":32767}}"#,
+        ] {
+            let command: Command = serde_json::from_str(sent).expect(sent);
+            assert!(command.fault().is_some(), "{sent}");
+        }
+        for sent in [
+            r#"{"play":{"place":1}}"#,
+            r#"{"remove":{"tracks":[{"places":[1,2]}]}}"#,
+            r#"{"equalizer":{"band":[9,-12.0]}}"#,
+            r#""next""#,
+        ] {
+            let command: Command = serde_json::from_str(sent).expect(sent);
+            assert_eq!(command.fault(), None, "{sent}");
+        }
+    }
+
+    #[test]
+    fn removing_the_missing_tracks_asks_the_disk_so_it_is_waited_for() {
+        assert!(Command::Remove(Removal::Missing).is_long());
+        assert!(!Command::Remove(Removal::Tracks(vec![Which::All])).is_long());
     }
 }

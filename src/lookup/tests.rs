@@ -6,6 +6,7 @@ use super::musicbrainz::{self, Client, Query, Source};
 use super::{Found, Hooks, Note, Sound, Stage, TextSearch, acoustid, find, fingerprint};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -154,6 +155,7 @@ fn look(
             pause: &|_| {},
             busy: &|| {},
             stage: &|stage| stages.borrow_mut().push(stage),
+            cancel: &AtomicBool::new(false),
         },
     );
     (result, stages.into_inner())
@@ -330,6 +332,7 @@ fn a_busy_acoustid_is_waited_on_before_the_fallback() {
             pause: &|_| waits.set(waits.get() + 1),
             busy: &|| told.set(told.get() + 1),
             stage: &|_| {},
+            cancel: &AtomicBool::new(false),
         },
     )
     .unwrap();
@@ -392,6 +395,7 @@ fn a_failed_text_search_does_not_hide_what_sound_found() {
             pause: &|_: Duration| {},
             busy: &|| {},
             stage: &|_| {},
+            cancel: &AtomicBool::new(false),
         },
     )
     .unwrap();
@@ -413,6 +417,7 @@ fn a_track_with_nothing_to_search_by_is_still_recognised_by_sound() {
             pause: &|_| {},
             busy: &|| {},
             stage: &|_| {},
+            cancel: &AtomicBool::new(false),
         },
     )
     .unwrap();
@@ -469,6 +474,7 @@ fn look_with(
             pause: &|_| {},
             busy: &|| {},
             stage: &|_| {},
+            cancel: &AtomicBool::new(false),
         },
     )
 }
@@ -534,4 +540,64 @@ fn releases_that_read_the_same_are_one_row() {
     )
     .unwrap();
     assert_eq!(found.candidates.len(), 1);
+}
+
+#[test]
+fn a_lookup_called_off_listens_to_nothing_and_asks_nothing() {
+    let brainz = Brainz::new();
+    let mut heard = sound(vec![recognised(0.97)]);
+    heard.listen = Arc::new(|_| panic!("the file is not read"));
+    let result = find(
+        Path::new("a.mp3"),
+        Some(&query()),
+        &brainz,
+        Some(&heard),
+        TextSearch::Always,
+        &Hooks {
+            pause: &|_| {},
+            busy: &|| {},
+            stage: &|_| {},
+            cancel: &AtomicBool::new(true),
+        },
+    );
+    assert_eq!(result, Err(musicbrainz::Error::Cancelled));
+    assert_eq!(brainz.texts() + brainz.recordings(), 0);
+}
+
+#[test]
+fn a_lookup_called_off_while_busy_sends_no_retry() {
+    let mut brainz = Brainz::new();
+    brainz.fail = Some(musicbrainz::Error::Busy(None));
+    let cancel = AtomicBool::new(false);
+    let result = find(
+        Path::new("a.mp3"),
+        Some(&query()),
+        &brainz,
+        None,
+        TextSearch::Always,
+        &Hooks {
+            pause: &|_| cancel.store(true, Ordering::Release),
+            busy: &|| {},
+            stage: &|_| {},
+            cancel: &cancel,
+        },
+    );
+    assert_eq!(result, Err(musicbrainz::Error::Cancelled));
+    assert_eq!(brainz.texts(), 1);
+}
+
+#[test]
+fn a_wait_ends_soon_after_it_is_called_off() {
+    let cancel = AtomicBool::new(false);
+    let waited = Cell::new(Duration::ZERO);
+    let pause = |step: Duration| {
+        waited.set(waited.get() + step);
+        cancel.store(waited.get() >= Duration::from_secs(1), Ordering::Release);
+    };
+    super::cancellable(&cancel, &pause)(Duration::from_secs(30));
+    assert_eq!(waited.get(), Duration::from_secs(1));
+    cancel.store(false, Ordering::Release);
+    waited.set(Duration::ZERO);
+    super::cancellable(&cancel, &pause)(Duration::from_millis(250));
+    assert_eq!(waited.get(), Duration::from_millis(250), "a whole wait");
 }

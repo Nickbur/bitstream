@@ -6,8 +6,8 @@
 use super::{http, musicbrainz};
 use crate::tags;
 use std::fmt;
-use std::io::Read;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const ENDPOINT: &str = "https://coverartarchive.org/release";
@@ -24,6 +24,8 @@ pub enum Error {
     Offline(String),
     /// What came isn't a picture Bitstream can read.
     Unreadable(String),
+    /// The load was called off before the request.
+    Cancelled,
 }
 
 impl fmt::Display for Error {
@@ -32,6 +34,7 @@ impl fmt::Display for Error {
         match self {
             Error::Busy(_) => f.write_str("the Cover Art Archive is busy"),
             Error::Offline(why) | Error::Unreadable(why) => f.write_str(why),
+            Error::Cancelled => f.write_str("it was stopped"),
         }
     }
 }
@@ -55,14 +58,18 @@ pub struct Cover {
 
 /// The front cover of `release`, or none when the archive has none. A busy
 /// archive is asked again on MusicBrainz's schedule (BS55); `pause` does the
-/// waiting.
+/// waiting. Once `cancel` is set the archive is asked no more.
 pub fn fetch(
     client: &dyn Client,
     release: &str,
+    cancel: &AtomicBool,
     pause: &dyn Fn(Duration),
 ) -> Result<Option<Arc<Cover>>, Error> {
     let mut attempt = 0;
     let picture = loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
         match client.front(release) {
             Err(Error::Busy(asked)) => match musicbrainz::retry_delay(attempt, asked) {
                 Some(delay) => {
@@ -87,6 +94,7 @@ pub fn fetch(
 pub struct Http {
     client: reqwest::blocking::Client,
     endpoint: String,
+    most_bytes: u64,
 }
 
 impl Http {
@@ -101,6 +109,7 @@ impl Http {
         Ok(Http {
             client,
             endpoint: endpoint.to_string(),
+            most_bytes: MOST_BYTES,
         })
     }
 }
@@ -124,12 +133,13 @@ impl Client for Http {
         if !status.is_success() {
             return Err(Error::Offline(format!("it answered {status}")));
         }
-        let mut picture = Vec::new();
-        response
-            .take(MOST_BYTES)
-            .read_to_end(&mut picture)
-            .map_err(|error| Error::Offline(error.to_string()))?;
-        Ok(Some(picture))
+        match http::body(response, self.most_bytes) {
+            Ok(picture) => Ok(Some(picture)),
+            Err(http::Trouble::Broken(why)) => Err(Error::Offline(why)),
+            Err(too_long @ http::Trouble::TooLong(_)) => {
+                Err(Error::Unreadable(too_long.to_string()))
+            }
+        }
     }
 }
 
@@ -180,7 +190,9 @@ mod tests {
     #[test]
     fn a_cover_comes_as_the_jpeg_to_store_and_a_small_one() {
         let client = answers(vec![Ok(Some(png(1200, 600)))]);
-        let cover = fetch(&client, "rel", &|_| {}).unwrap().expect("a cover");
+        let cover = fetch(&client, "rel", &AtomicBool::new(false), &|_| {})
+            .unwrap()
+            .expect("a cover");
         let size = |bytes: &[u8]| {
             let picture = image::load_from_memory(bytes).unwrap();
             (picture.width(), picture.height())
@@ -202,10 +214,13 @@ mod tests {
             Err(Error::Busy(Some(Duration::from_secs(9)))),
             Ok(None),
         ]);
-        assert_eq!(fetch(&client, "rel", &pause), Ok(None));
+        assert_eq!(
+            fetch(&client, "rel", &AtomicBool::new(false), &pause),
+            Ok(None)
+        );
         assert_eq!(*waited.borrow(), [1, 9]);
         let client = answers(vec![Err(Error::Busy(None)); 5]);
-        let error = fetch(&client, "rel", &pause).unwrap_err();
+        let error = fetch(&client, "rel", &AtomicBool::new(false), &pause).unwrap_err();
         assert_eq!(
             error.to_string(),
             "Couldn't load the cover: the Cover Art Archive is busy"
@@ -218,9 +233,9 @@ mod tests {
             Err(Error::Offline("no connection".into())),
             Ok(Some(b"not a picture".to_vec())),
         ]);
-        let error = fetch(&client, "rel", &|_| {}).unwrap_err();
+        let error = fetch(&client, "rel", &AtomicBool::new(false), &|_| {}).unwrap_err();
         assert_eq!(error.to_string(), "Couldn't load the cover: no connection");
-        let error = fetch(&client, "rel", &|_| {}).unwrap_err();
+        let error = fetch(&client, "rel", &AtomicBool::new(false), &|_| {}).unwrap_err();
         assert!(matches!(error, Error::Unreadable(_)), "{error:?}");
     }
 
@@ -260,6 +275,30 @@ mod tests {
             "an id can't lead elsewhere"
         );
         assert_eq!(asked[1], "GET /items/1.jpg HTTP/1.1");
+    }
+
+    #[test]
+    fn a_cover_past_the_limit_is_an_error_and_not_a_cut_picture() {
+        let (address, served) = http::serve(vec![answer("200 OK", "", b"picture")]);
+        let mut http = Http::at(&format!("{address}/release")).unwrap();
+        http.most_bytes = 6;
+        let refused = http.front("rel");
+        assert!(
+            matches!(&refused, Err(Error::Unreadable(why)) if why.starts_with("it is larger than")),
+            "{refused:?}"
+        );
+        served.join().unwrap();
+    }
+
+    #[test]
+    fn a_load_called_off_while_the_archive_is_busy_asks_no_more() {
+        let cancel = AtomicBool::new(false);
+        let client = answers(vec![Err(Error::Busy(None))]);
+        let pause = |_| cancel.store(true, Ordering::Release);
+        assert_eq!(
+            fetch(&client, "rel", &cancel, &pause),
+            Err(Error::Cancelled)
+        );
     }
 
     #[test]

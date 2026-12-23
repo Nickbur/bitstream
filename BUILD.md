@@ -547,6 +547,8 @@ is, then every licence text). About, Third-party licences opens both.
     `bitstream --register-skill` puts the guide for AI agents (spec 8.1) into
     `~/.agents/skills/bitstream` and, if `~/.claude` exists,
     `~/.claude/skills/bitstream`, unless the user switched it off in Settings.
+    Before it replaces or deletes files, the installer ends a running
+    `bitstream-do.exe` (an AI chat keeps `bitstream-do mcp` open).
     The uninstaller removes the files, the file types, the Explorer menu, the
     guide (`--remove-skill`) and the launch-at-login entry; an old version
     uninstalled by an update keeps the file types, the menu, the guide and the
@@ -561,7 +563,8 @@ is, then every licence text). About, Third-party licences opens both.
     the build machine's folders from the binary's search path and writes
     `target/package/macos-packager.json`: `Cargo.toml`'s settings with those
     dylibs as `frameworks`, which cargo-packager copies into
-    `Contents/Frameworks` and signs. The sound bank and the notices go to
+    `Contents/Frameworks` and signs. `bitstream-do` goes into `Contents/MacOS`
+    beside the player and is signed with it. The sound bank and the notices go to
     `Contents/Resources`, the document types of `file-associations` into
     `Info.plist`. Packaging for macOS needs the certificate,
     `APPLE_CERTIFICATE` and `APPLE_CERTIFICATE_PASSWORD`, plus an App Store
@@ -585,7 +588,10 @@ Releases are built by GitHub Actions, not on a developer machine:
     `latest.json` for the in-app updater and `SHA256SUMS.txt`. Everything goes
     into a draft GitHub release.
 3. Publishing the draft runs `packages.yml`, which puts the version into the
-    Scoop bucket, the Homebrew tap and winget.
+    Scoop bucket, the Homebrew tap and winget. Scoop and Homebrew put
+    `bitstream-do` on the PATH and run `--remove-skill` before an uninstall
+    (Scoop first quits the player and ends a running `bitstream-do`); the
+    cask says `auto_updates`, since the app updates itself.
 
 Windows signing goes through [SignPath](https://signpath.org) (free for open
 source): every signing request waits for an approval in SignPath. Without its

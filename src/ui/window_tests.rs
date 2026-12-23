@@ -7,7 +7,7 @@
 
 use super::app::{
     CloseBar, CycleRepeat, FindTrack, Next, OpenFileInfo, OpenSettings, OpenUrl, Pause, Play,
-    PlayPause, Previous, QueueTracks, RemoveTracks, ScaleDown, ScaleReset, ScaleUp, SeekBack,
+    PlayPause, Previous, QueueTracks, Quit, RemoveTracks, ScaleDown, ScaleReset, ScaleUp, SeekBack,
     SeekForward, SelectAllTracks, Stop, ToggleAlwaysOnTop, ToggleShuffle, VolumeDown, VolumeUp,
 };
 use super::card::{Card, card_text};
@@ -17,6 +17,7 @@ use super::playlist_ops::{ListAction, ListCommand};
 use super::settings_window::{Change, SettingsWindow};
 use super::tag_window::TagWindow;
 use super::vis_menu::SetVis;
+use super::widgets::probes;
 use super::{Bar, Player};
 use crate::audio::{Status, fixtures};
 use crate::inbox::Playback;
@@ -121,16 +122,14 @@ impl Window {
         let slot = built.clone();
         let mut cx = if in_root {
             let handle = app.add_window(move |window, cx| {
-                let player =
-                    cx.new(|cx| Player::new(window, cx, settings, data, true, Open::default()));
+                let player = cx.new(|cx| Player::new(window, cx, settings, data, true, false));
                 *slot.borrow_mut() = Some(player.clone());
                 gpui_kit::base::Root::new(player, window, cx)
             });
             VisualTestContext::from_window(*handle, &app)
         } else {
-            let handle = app.add_window(move |window, cx| {
-                Player::new(window, cx, settings, data, true, Open::default())
-            });
+            let handle = app
+                .add_window(move |window, cx| Player::new(window, cx, settings, data, true, false));
             *slot.borrow_mut() = Some(handle.root(&mut app).expect("the player view"));
             VisualTestContext::from_window(*handle, &app)
         };
@@ -584,6 +583,31 @@ fn the_playlist_selects_searches_queues_and_runs_its_commands() {
     assert!(files.iter().all(|file| file.is_file()));
 }
 
+/// A newer version the check at launch found waits in Settings, About,
+/// ready to install, instead of only in the log (spec 12).
+#[test]
+fn a_version_found_at_launch_is_offered_in_about() {
+    let mut window = Window::open("update-found", Window::silent());
+    window.update(|player, _, _| player.update_found = Some(crate::update::tests::found()));
+    window.act(OpenSettings);
+    let handle = window
+        .read(|player| player.settings_window)
+        .expect("the Settings window is open");
+    let mut cx = VisualTestContext::from_window(handle, &window.cx);
+    let settings = cx
+        .update(|window, cx| {
+            gpui_kit::base::Root::read(window, cx)
+                .view()
+                .clone()
+                .downcast::<SettingsWindow>()
+        })
+        .expect("a Settings window");
+    assert_eq!(
+        settings.read_with(&cx, |settings, _| settings.update_offered()),
+        Some("1.2.0".to_string())
+    );
+}
+
 #[test]
 fn the_settings_window_opens_shows_every_page_and_applies_changes() {
     let mut window = Window::open("settings", Window::silent());
@@ -726,6 +750,57 @@ fn the_pointer_is_a_hand_over_what_can_be_pressed() {
     cx.run_until_parked();
     let others = hands_down(&mut cx, 690.);
     assert_ne!(others, fields, "a press goes through to the page");
+}
+
+/// The window's top edge stretches the playlist both ways under the resize
+/// pointer and covers the strip's drag area only along the top (spec 2,
+/// BS66). With the playlist hidden the window keeps its height: no edge.
+#[test]
+fn the_top_edge_stretches_the_playlist_up_and_down() {
+    let mut window = Window::open("top-edge", Window::silent());
+    window.draw();
+    let edge = layout::PL_GRIP / 2.;
+    let first = window.read(|player| player.settings.playlist_height);
+    let cx = &mut window.cx;
+    assert_eq!(pointer(cx, 200., edge), "ResizeUpDown", "the top edge");
+    let strip = layout::STRIP_HEIGHT / 2.;
+    assert_eq!(pointer(cx, 200., strip), "Arrow", "the strip under it");
+
+    window.drag((200., edge), (200., edge - 40.));
+    assert_eq!(
+        window.read(|player| player.settings.playlist_height),
+        first + 40.,
+        "up: taller"
+    );
+    // The test window takes a new size into its bounds but tells nobody.
+    let tall = window
+        .cx
+        .update(|window, _| f32::from(window.bounds().size.height));
+    assert_eq!(tall, layout::SECTIONS_TOP + first + 40., "the window grew");
+    window.drag((200., edge), (200., edge + 60.));
+    let shorter = first - 20.;
+    assert_eq!(
+        window.read(|player| player.settings.playlist_height),
+        shorter,
+        "down: shorter"
+    );
+    assert!(window.read(|player| player.drag.is_none()));
+    let saved = window.read(|player| Settings::load(&player.settings_path));
+    assert_eq!(
+        saved.playlist_height, shorter,
+        "saved as the button came up"
+    );
+
+    let buttons = main_y(layout::BUTTONS_Y + layout::BUTTON.1 / 2.);
+    window.click(layout::PL_TOGGLE_X + 15., buttons);
+    assert!(!window.read(|player| player.settings.show_playlist));
+    assert_eq!(pointer(&mut window.cx, 200., edge), "Arrow", "no edge");
+    window.drag((200., edge), (200., edge - 40.));
+    assert_eq!(
+        window.read(|player| player.settings.playlist_height),
+        shorter,
+        "nothing to stretch"
+    );
 }
 
 #[test]
@@ -1078,6 +1153,20 @@ fn several_tracks_keep_what_differs_and_take_what_is_typed() {
     );
 }
 
+/// Whether File info's question is open.
+fn tags_asking(window: &mut Window) -> bool {
+    let (cx, view) = tag_window(window);
+    view.read_with(&cx, |tags, _| tags.is_asking())
+}
+
+/// Press a button of File info's question.
+fn answer_tags(window: &mut Window, button: &str) {
+    let (mut cx, _) = tag_window(window);
+    let bounds = probes::drawn(button).expect("the question's button");
+    cx.simulate_click(bounds.center(), Modifiers::none());
+    window.settle();
+}
+
 /// BS44: closing with typed changes asks first; Cancel stays, Don't save
 /// closes and writes nothing.
 #[test]
@@ -1092,13 +1181,15 @@ fn closing_with_unsaved_changes_asks_first() {
     type_tag(&mut window, "Title", "Typed Title");
     view.update_in(&mut cx, |tags, window, cx| tags.request_close(window, cx));
     window.settle();
-    assert!(window._app.has_pending_prompt(), "it asks");
-    window._app.simulate_prompt_answer("Cancel");
+    assert!(tags_asking(&mut window), "it asks");
+    // Esc cancels the question, not the window.
+    press(&mut cx, "escape");
     window.settle();
+    assert!(!tags_asking(&mut window));
     assert!(view.read_with(&cx, |tags, _| tags.is_dirty()), "still open");
     view.update_in(&mut cx, |tags, window, cx| tags.request_close(window, cx));
     window.settle();
-    window._app.simulate_prompt_answer("Don't save");
+    answer_tags(&mut window, "answer Don't save");
     window.wait(50);
     let open = window
         .read(|player| player.tag_window.clone())
@@ -1221,6 +1312,81 @@ fn the_stream_info_shows_the_live_bitrate_of_a_variable_bitrate_file() {
         window.act(Pause);
         window.wait(1_200);
         assert_eq!(info(&mut window).1, Some(first));
+    }
+}
+
+/// Past 999 rows each number stays on its row's line: the column is as wide
+/// as "1000." measured. A width counted per digit runs short of the font's
+/// digits and puts the number on a second line, above the row's text.
+#[test]
+fn row_numbers_past_999_stay_on_their_rows_line() {
+    let mut window = Window::open("row-numbers", Window::silent());
+    window.update(|player, _, cx| {
+        let mut entries = crate::playlist::test_entries(1200);
+        for entry in &mut entries {
+            entry.meta.duration = Some(196.);
+        }
+        player.playlist.append(entries);
+        player.refresh_view(cx);
+    });
+    window.draw();
+    window.update(|player, _, _| {
+        player
+            .list_scroll
+            .scroll_to_item(990, gpui_kit::ScrollStrategy::Top);
+    });
+    window.draw();
+    probes::forget();
+    window.draw();
+    let scale = window.read(Player::scale);
+    let label = window.cx.update(|window, _| {
+        let text = "1000.";
+        let run = gpui_kit::TextRun {
+            len: text.len(),
+            font: window.text_style().font(),
+            color: gpui_kit::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        window
+            .text_system()
+            .shape_line(
+                text.into(),
+                px(super::playlist_view::ROW_TEXT * scale),
+                &[run],
+                None,
+            )
+            .width
+    });
+    let drawn: Vec<_> = (980..1020)
+        .filter_map(|row| {
+            let number = probes::drawn(&format!("row number {row}"))?;
+            let length = probes::drawn(&format!("row length {row}"))?;
+            Some((row, number, length))
+        })
+        .collect();
+    let rows: Vec<usize> = drawn.iter().map(|(row, ..)| *row).collect();
+    assert!(
+        rows.contains(&998) && rows.contains(&999),
+        "999. and 1000. drawn: {rows:?}"
+    );
+    let right = drawn[0].1.right();
+    for (row, number, length) in drawn {
+        assert!(
+            number.size.width >= label,
+            "row {row}: {number:?}, label {label:?}"
+        );
+        // One line, level with the length on the same row.
+        assert!(
+            (number.size.height - length.size.height).abs() < px(0.5),
+            "row {row}: {number:?} beside {length:?}"
+        );
+        assert!(
+            (number.center().y - length.center().y).abs() < px(0.5),
+            "row {row}: {number:?} beside {length:?}"
+        );
+        assert_eq!(number.right(), right, "row {row}");
     }
 }
 
@@ -1497,6 +1663,411 @@ fn the_playlist_is_not_drawn_again_while_the_visualization_moves() {
     );
 }
 
+/// How often the window is drawn over a second of the test's clock, in steps
+/// of a millisecond, as a display of 120 Hz or more would show each draw.
+fn draws_in_a_second(window: &mut Window) -> usize {
+    use super::live::{Piece, renders};
+    let before = renders::count(Piece::Left);
+    for _ in 0..1000 {
+        window
+            ._app
+            .executor()
+            .advance_clock(Duration::from_millis(1));
+        window.settle();
+    }
+    renders::count(Piece::Left) - before
+}
+
+/// BS47: the visualization and a scrolling title move in the same frames.
+/// With a timer each, started apart, the window was drawn twice as often.
+#[test]
+fn a_scrolling_title_adds_no_frames_to_the_visualization() {
+    let mut window = Window::open("frame-rate", Window::silent());
+    window.add(three_tones(), true);
+    window.wait(300);
+    let name = |window: &mut Window, title: String| {
+        window.update(|player, _, cx| {
+            let track = player.track.as_mut().expect("a track plays");
+            track.meta.artist = None;
+            track.meta.title = Some(title);
+            cx.notify();
+        });
+    };
+    name(&mut window, "A".into());
+    assert!(!window.read(|player| player.title_scrolling));
+    let alone = draws_in_a_second(&mut window);
+    // The title starts to move in the middle of a frame.
+    window
+        ._app
+        .executor()
+        .advance_clock(Duration::from_millis(7));
+    window.settle();
+    name(&mut window, "A title far too long for its glass ".repeat(4));
+    assert!(window.read(|player| player.title_scrolling));
+    let both = draws_in_a_second(&mut window);
+    println!("draws a second: {alone} with the visualization, {both} with the title too");
+    assert!(
+        both <= alone * 6 / 5,
+        "{alone} draws a second, then {both} once the title moved"
+    );
+}
+
+/// A key pressed and let go, as a button needs for Enter.
+fn press(cx: &mut VisualTestContext, key: &'static str) {
+    let keystroke = gpui_kit::Keystroke::parse(key).expect("a key");
+    cx.simulate_event(gpui_kit::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(gpui_kit::KeyUpEvent { keystroke });
+    cx.run_until_parked();
+}
+
+/// U2: a touchpad tap presses and releases before the next frame is drawn.
+#[test]
+fn a_tap_ends_a_sliders_drag_before_any_frame() {
+    use gpui_kit::{InputEvent as _, MouseDownEvent, MouseUpEvent};
+    let mut window = Window::open("tap", Window::silent());
+    window.add(vec![tone("window-tap.flac", "First Light")], true);
+    window.wait(300);
+    let tap = |window: &mut Window, position: Point<Pixels>| {
+        // Both events in one go: no draw comes between them.
+        window.cx.update(|window, cx| {
+            let down = MouseDownEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            };
+            window.dispatch_event(down.to_platform_input(), cx);
+            let up = MouseUpEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            };
+            window.dispatch_event(up.to_platform_input(), cx);
+        });
+        window.settle();
+        assert_eq!(window.read(|player| player.drag), None);
+    };
+    let (x, y, width, _) = layout::SEEK;
+    tap(&mut window, at(x + width / 2., main_y(y + 6.)));
+    assert!(
+        window.read(|player| player.seek_hold.is_some()),
+        "it sought"
+    );
+    let (x, y, width, _) = layout::VOLUME;
+    tap(&mut window, at(x + width / 2., main_y(y + 11.)));
+    let saved = window.read(|player| Settings::load(&player.settings_path));
+    assert!((saved.volume - 0.5).abs() < 0.02, "saved: {}", saved.volume);
+    window.act(Stop);
+}
+
+/// U3: a notch of the wheel is one step; a trackpad's small moves add up.
+#[test]
+fn the_wheel_steps_the_volume_by_notches_not_by_events() {
+    use gpui_kit::{ScrollDelta, ScrollEvent};
+    let mut window = Window::open("wheel", Window::silent());
+    window.update(|player, _, _| player.set_volume(0.5));
+    let (x, y, width, _) = layout::VOLUME;
+    let scroll = |window: &mut Window, delta: ScrollDelta| {
+        window.cx.simulate_event(ScrollEvent {
+            position: at(x + width / 2., main_y(y + 11.)),
+            delta,
+            ..Default::default()
+        });
+        window.settle();
+        window.read(|player| player.settings.volume)
+    };
+    let pixels = |y: f32| ScrollDelta::Pixels(point(px(0.), px(y)));
+    for _ in 0..3 {
+        assert_eq!(scroll(&mut window, pixels(5.)), 0.5, "not yet a step");
+    }
+    assert!((scroll(&mut window, pixels(5.)) - 0.55).abs() < 1e-4);
+    scroll(&mut window, pixels(15.));
+    assert!(
+        (scroll(&mut window, pixels(-15.)) - 0.55).abs() < 1e-4,
+        "turning back starts afresh"
+    );
+    let notch = super::platform::wheel_lines_per_notch().unwrap_or(1.);
+    let down = ScrollDelta::Lines(point(0., -notch));
+    assert!((scroll(&mut window, down) - 0.5).abs() < 1e-4);
+}
+
+/// U7: with nothing playing the visualization is fed silence, so it comes to
+/// rest whatever the tap still holds.
+#[test]
+fn the_visualization_comes_to_rest_when_nothing_plays() {
+    use crate::vis::Mode;
+    let mut window = Window::open("silence", Window::silent());
+    for mode in [Mode::Scope, Mode::Spectrum] {
+        window.update(|player, _, _| {
+            player.settings.vis.mode = mode;
+            player.engine.fill_tap(0.8);
+            player.advance_vis();
+        });
+        assert!(window.read(|player| !player.vis_moving()), "{mode:?}");
+        assert!(window.read(|player| player.samples.iter().all(|&s| s == 0.)));
+    }
+}
+
+/// U8: the engine changes its status on its own thread; the buttons follow
+/// even when the redraw after the press came first.
+#[test]
+fn the_lit_button_follows_a_status_that_changes_later() {
+    use super::live::{Piece, renders};
+    let mut window = Window::open("late-status", Window::silent());
+    window.add(vec![tone("window-late.flac", "First Light")], true);
+    window.wait(300);
+    window.update(|player, _, cx| player.tick(false, cx));
+    // Paused with no redraw asked for, as when the press's redraw was too
+    // early to see it.
+    window.read(|player| player.engine.pause());
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(window.read(|player| player.engine.status() == Status::Paused));
+    let drawn = renders::count(Piece::Main);
+    window.update(|player, _, cx| player.tick(false, cx));
+    assert!(renders::count(Piece::Main) > drawn);
+}
+
+/// U10, U11, U16: a station's line with a long name scrolls; standing still
+/// under reduce motion, the whole line is in a tooltip.
+#[test]
+fn a_cut_title_line_still_says_what_is_happening() {
+    let mut window = Window::open("cut-title", Window::silent());
+    let title_at = (
+        layout::RIGHT_GLASS.0 + layout::TITLE.0 + 100.,
+        main_y(layout::RIGHT_GLASS.1 + layout::TITLE.1 + 10.),
+    );
+    window.draw();
+    assert!(!window.read(|player| player.title_scrolling), "the hint");
+    let pointer_at = |window: &mut Window| pointer(&mut window.cx, title_at.0, title_at.1);
+    assert_eq!(pointer_at(&mut window), "Arrow", "nothing to open");
+
+    let name = "Very Long Station Name of the Night Broadcast";
+    window.update(|player, _, cx| {
+        let mut entry = crate::playlist::Entry::new(
+            crate::playlist::Location::Url("http://radio.example.com/live".into()),
+            crate::media::TrackMeta::default(),
+        );
+        entry.meta.title = Some(name.into());
+        player.playlist.append(vec![entry]);
+        player.refresh_view(cx);
+        player.playlist.set_current(0);
+        let entry = player.playlist.get(0).expect("the station");
+        player.track = Some(super::Track::of(entry));
+        player.link = Some(super::Link::Connecting);
+        cx.notify();
+    });
+    assert!(window.read(|player| player.title_scrolling));
+    assert_eq!(pointer_at(&mut window), "PointingHand", "File info");
+
+    window.update(|player, _, cx| {
+        player.reduce_motion = true;
+        cx.notify();
+    });
+    assert!(!window.read(|player| player.title_scrolling));
+    let whole = "Very Long Station Name of the Night Broadcast: connecting...";
+    assert_eq!(crate::format::connecting(name), whole);
+    window.hover(title_at.0, title_at.1);
+    rest(&mut window);
+    assert!(probes::drawn(whole).is_some(), "the whole line");
+}
+
+/// Let the pointer rest long enough for a tooltip to show.
+fn rest(window: &mut Window) {
+    window
+        ._app
+        .executor()
+        .advance_clock(Duration::from_millis(700));
+    window.settle();
+    window.draw();
+}
+
+/// U12: with a cover the widest stream info is cut, never wrapped or run past
+/// the glass.
+#[test]
+fn a_wide_stream_info_stays_on_its_one_row() {
+    let mut window = Window::open("wide-info", Window::silent());
+    let cover = png_bytes(48, 48, 90);
+    window.add(vec![with_cover("wide-info.flac", Some(&cover))], true);
+    window.wait(500);
+    window.update(|player, _, cx| {
+        let track = player.track.as_mut().expect("a track plays");
+        track.meta.format = Some(crate::media::Format::Flac);
+        track.meta.bit_depth = Some(24);
+        track.meta.kbps = Some(4608);
+        track.meta.sample_rate = Some(192_000);
+        track.meta.channels = Some(6);
+        player.live_kbps = None;
+        player.live_read = Some(std::time::Instant::now());
+        player.engine.stop();
+        cx.notify();
+    });
+    window.wait(100);
+    assert!(
+        window.read(|player| player.title_cover.as_ref().is_some_and(|c| c.1.is_some())),
+        "the cover shows"
+    );
+    probes::forget();
+    window.draw();
+    let row = probes::drawn("stream-info").expect("the row");
+    let items: Vec<_> = (0..4)
+        .filter_map(|i| probes::drawn(&format!("stream-info {i}")))
+        .collect();
+    assert!(items.len() >= 3, "{items:?}");
+    for item in items {
+        assert!(item.right() <= row.right() + px(0.5), "{item:?} in {row:?}");
+        assert!(item.size.height <= row.size.height + px(0.5), "{item:?}");
+    }
+}
+
+/// U15: the buttons that show only an icon say what they do and their key.
+#[test]
+fn every_icon_button_names_itself_and_its_key_on_hover() {
+    let mut window = Window::open("tips", Window::silent());
+    let strip = layout::STRIP_HEIGHT / 2.;
+    let row = transport(0).1;
+    let (minimize, close) = if cfg!(target_os = "macos") {
+        ("Minimize (Cmd+M)", "Close (Cmd+W)")
+    } else {
+        ("Minimize", "Close (Alt+F4)")
+    };
+    // The test's window is the screen's width, wider than the player.
+    let width = window
+        .cx
+        .update(|window, _| f32::from(window.viewport_size().width));
+    let buttons = [
+        (transport(0), "Previous (Z)"),
+        (transport(1), "Play (X)"),
+        (transport(2), "Pause (C)"),
+        (transport(3), "Stop (V)"),
+        (transport(4), "Next (B)"),
+        ((layout::OPEN_X + 15., row), "Open files (L)"),
+        ((layout::SHUFFLE_X + 15., row), "Shuffle (S)"),
+        ((layout::REPEAT_X + 15., row), "Repeat (R)"),
+        ((16., strip), "Menu"),
+        ((width - 48., strip), minimize),
+        ((width - 16., strip), close),
+    ];
+    for ((x, y), says) in buttons {
+        window.hover(x, y);
+        rest(&mut window);
+        assert!(probes::drawn(says).is_some(), "{says}");
+    }
+}
+
+static BINNED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn note_binned(files: &[PathBuf]) -> anyhow::Result<()> {
+    BINNED.lock().unwrap().extend_from_slice(files);
+    Ok(())
+}
+
+/// Spec 16: Delete from disk asks in the player's own panel. Nothing goes
+/// before the answer; Esc, Cancel and an Enter that never left Cancel keep
+/// everything, and while it is open the keys and the rows do nothing.
+#[test]
+fn delete_from_disk_asks_in_the_players_own_panel() {
+    let mut window = Window::open("delete-asks", Window::silent());
+    let files = three_tones();
+    window.add(files.clone(), false);
+    window.update(|player, _, _| player.to_bin = note_binned);
+    select_rows(&mut window, &[0]);
+    let asking = |window: &mut Window| window.read(|player| player.question.is_some());
+    let click = |window: &mut Window, button: &str| {
+        let bounds = probes::drawn(button).expect("the button");
+        window.cx.simulate_click(bounds.center(), Modifiers::none());
+        window.settle();
+    };
+    let ask = |window: &mut Window| {
+        window.act(ListAction(ListCommand::DeleteFromDisk));
+        assert!(asking(window), "it asks");
+    };
+    let go = if cfg!(target_os = "macos") {
+        "answer Move to Trash"
+    } else {
+        "answer Move to Recycle Bin"
+    };
+    let (top, ..) = list_place(&mut window);
+
+    ask(&mut window);
+    assert!(!window._app.has_pending_prompt(), "no system prompt");
+    // The window's keys, and the second row under the panel's layer.
+    window.cx.simulate_keystrokes("x delete s");
+    window.click(30., top + layout::PL_ROW_HEIGHT + 4.);
+    assert_eq!(window.read(|player| player.playlist.len()), 3);
+    assert!(window.read(|player| player.track.is_none()));
+    assert!(window.read(|player| !player.settings.shuffle));
+    assert!(window.read(|player| !player.playlist.entries()[1].selected));
+    press(&mut window.cx, "escape");
+    assert!(!asking(&mut window), "Esc cancels");
+
+    ask(&mut window);
+    click(&mut window, "answer Cancel");
+    assert!(!asking(&mut window));
+
+    ask(&mut window);
+    press(&mut window.cx, "enter");
+    assert!(!asking(&mut window), "Enter pressed Cancel");
+
+    assert!(BINNED.lock().unwrap().is_empty());
+    assert_eq!(window.read(|player| player.playlist.len()), 3);
+    // The keys are the window's again.
+    window.act(ToggleShuffle);
+    window.cx.simulate_keystrokes("s");
+    window.settle();
+    assert!(window.read(|player| !player.settings.shuffle));
+
+    // A press elsewhere in the window leaves the keys with the question.
+    ask(&mut window);
+    window.click(200., layout::STRIP_HEIGHT / 2.);
+    window.draw();
+    press(&mut window.cx, "tab");
+    press(&mut window.cx, "enter");
+    window.wait(100);
+    assert_eq!(BINNED.lock().unwrap().as_slice(), &files[..1]);
+    assert_eq!(window.read(|player| player.playlist.len()), 2);
+    assert!(!asking(&mut window));
+
+    // And by the button itself; hiding the playlist takes a question along.
+    BINNED.lock().unwrap().clear();
+    select_rows(&mut window, &[0]);
+    ask(&mut window);
+    click(&mut window, go);
+    window.wait(100);
+    assert_eq!(BINNED.lock().unwrap().as_slice(), &files[1..2]);
+    select_rows(&mut window, &[0]);
+    ask(&mut window);
+    window.click(layout::PL_TOGGLE_X + 15., transport(0).1);
+    assert!(!window.read(|player| player.settings.show_playlist));
+    assert!(window.read(|player| player.question.is_none()));
+    assert_eq!(window.read(|player| player.playlist.len()), 1);
+}
+
+/// U13: File info on a large scale is no larger than the screen's work area,
+/// and drawn smaller as a whole.
+#[test]
+fn file_info_is_scaled_to_fit_the_screen() {
+    let settings = Settings {
+        scale: 200,
+        ..Window::silent()
+    };
+    let mut window = Window::open_in_root("fit-screen", settings);
+    open_tags_for(
+        &mut window,
+        &[tagged("fit.flac", "First Light", "Kalyna Drift")],
+    );
+    let (mut cx, _) = tag_window(&mut window);
+    // The test's screen is 1920 x 1080.
+    let size = cx.update(|window, _| window.viewport_size());
+    let (width, height) = super::tag_window::SIZE;
+    assert_eq!(f32::from(size.height), 1080.);
+    assert!((f32::from(size.width) - width * 1080. / height).abs() < 1.);
+}
+
 /// Whether a DLL is loaded in this process.
 #[cfg(windows)]
 fn loaded(dll: &str) -> bool {
@@ -1546,7 +2117,7 @@ fn start_up_with_a_saved_playlist_probe() {
             })
             .collect();
         let json = crate::playlist::store::to_json(&entries, &Default::default()).unwrap();
-        crate::playlist::store::write(&crate::config::playlist_path(data), &json).unwrap();
+        crate::config::write_atomic(&crate::config::playlist_path(data), &json).unwrap();
     });
     assert_eq!(window.read(|player| player.playlist.len()), 3);
     for dll in DELAYED {
@@ -2012,7 +2583,7 @@ fn a_half_read_playlist_is_finished_at_the_next_start() {
             })
             .collect();
         let json = crate::playlist::store::to_json(&entries, &Default::default()).unwrap();
-        crate::playlist::store::write(&crate::config::playlist_path(data), &json).unwrap();
+        crate::config::write_atomic(&crate::config::playlist_path(data), &json).unwrap();
     });
     assert_eq!(window.read(|player| player.playlist.unread_count()), 2);
     window.finish_reading();
@@ -3563,4 +4134,849 @@ fn search_failed_rows_again_touches_only_the_failed_rows() {
     let rows = table(&mut window);
     assert!(rows[1].1.starts_with("Somebody Else - Druh") || rows[1].1.contains("Druh"));
     assert!(rows[0].2, "the first row kept its tick");
+}
+
+/// Spec 3, Errors: a data file that can't be read is kept aside and each one
+/// is said once, one line after the other.
+#[test]
+fn damaged_data_files_are_kept_and_said_at_start() {
+    let mut window = Window::open_prepared("damaged", Window::silent(), false, |data| {
+        for path in [
+            crate::config::playlist_path(data),
+            crate::config::equalizer_path(data),
+        ] {
+            std::fs::write(path, "{ broken").unwrap();
+        }
+        // As the settings are read before the window is there.
+        let settings = crate::config::settings_path(data);
+        std::fs::write(&settings, "{ broken").unwrap();
+        Settings::load(&settings);
+    });
+    for expected in [
+        "settings.json couldn't be read: it is kept as settings.json.damaged and the settings start at their defaults",
+        "playlist.json couldn't be read: it is kept as playlist.json.damaged and the playlist starts empty",
+        "equalizer.json couldn't be read: it is kept as equalizer.json.damaged and the equalizer starts at its defaults",
+    ] {
+        window.update(|player, _, cx| {
+            let line = player.notice.clone().map(|(line, _)| line);
+            assert_eq!(line.as_deref(), Some(expected));
+            // Its time is over.
+            player.notice = Some((String::new(), std::time::Instant::now()));
+            player.tick(false, cx);
+        });
+    }
+    assert!(window.read(|player| player.notice.is_none()));
+}
+
+/// A playlist write that fails is tried again, and Quit writes what never
+/// reached the disk.
+#[test]
+fn a_failed_playlist_write_is_not_forgotten() {
+    let mut window = Window::open("save-retry", Window::silent());
+    let path = window.read(|player| player.playlist_path.clone());
+    let temp = path.with_extension("json.tmp");
+    std::fs::create_dir_all(&temp).unwrap();
+    window.update(|player, _, cx| {
+        player.playlist_changed = Some(std::time::Instant::now() - Duration::from_secs(5));
+        player.save_playlist_if_due(cx);
+    });
+    window.settle();
+    assert!(window.read(|player| player.playlist_changed.is_some()));
+    assert!(!path.exists());
+    std::fs::remove_dir(&temp).unwrap();
+    window.update(|player, _, _| {
+        // Quit must write it even if the retry has not been booked yet.
+        player.playlist_changed = None;
+        player.save_playlist_now();
+    });
+    assert!(path.exists());
+}
+
+fn bin_refuses(_: &[PathBuf]) -> anyhow::Result<()> {
+    anyhow::bail!("in use")
+}
+
+/// Spec 6, Row menu: the file of a stopped-to-be-deleted track is let go, so
+/// it can go to the bin.
+#[test]
+fn delete_from_disk_lets_go_of_the_playing_file() {
+    let mut window = Window::open("bin-playing", Window::silent());
+    window.add(three_tones(), true);
+    window.wait(300);
+    window.update(|player, _, cx| {
+        player.to_bin = bin_refuses;
+        let id = player.track.as_ref().expect("a track plays").id;
+        let deletion = player.playlist.deletion_of(&[id]);
+        player.delete_from_disk(deletion, None, cx);
+    });
+    window.wait(600);
+    // Nothing is open any more, so the engine has nothing to resume.
+    window.update(|player, _, _| player.engine.play());
+    window.wait(300);
+    assert_eq!(
+        window.read(|player| player.engine.status()),
+        Status::Stopped
+    );
+}
+
+/// The track opened ahead of its turn is let go as well.
+#[test]
+fn delete_from_disk_lets_go_of_the_track_opened_ahead() {
+    let mut window = Window::open("bin-ahead", Window::silent());
+    window.add(three_tones(), true);
+    window.wait(300);
+    window.update(|player, _, cx| {
+        player.to_bin = bin_refuses;
+        player.sync_next();
+        assert!(matches!(player.next_sent, Some(Some(_))));
+        let id = player.playlist.entries()[1].id();
+        let deletion = player.playlist.deletion_of(&[id]);
+        player.delete_from_disk(deletion, None, cx);
+        assert_eq!(player.next_sent, Some(None));
+    });
+    window.wait(600);
+    // The bin refused: the track is next again.
+    window.update(|player, _, _| {
+        player.sync_next();
+        assert!(matches!(player.next_sent, Some(Some(_))));
+    });
+}
+
+/// Copies of the three tones in `folder`, for a test that changes the files.
+fn own_tones(folder: &Folder) -> Vec<PathBuf> {
+    three_tones()
+        .into_iter()
+        .map(|tone| {
+            let copy = folder.0.join(tone.file_name().expect("a file name"));
+            std::fs::copy(&tone, &copy).expect("a copy");
+            copy
+        })
+        .collect()
+}
+
+#[test]
+fn removing_the_selected_tracks_leaves_those_a_search_hides() {
+    let mut window = Window::open("search-remove", Window::silent());
+    window.add(three_tones(), false);
+    window.act(SelectAllTracks);
+    window.act(FindTrack);
+    window.cx.simulate_input("trams");
+    window.settle();
+    assert_eq!(window.read(|player| player.playlist.selected_count()), 1);
+    window.act(ListAction(ListCommand::RemoveSelected));
+    assert_eq!(window.read(|player| player.playlist.len()), 2);
+}
+
+#[test]
+fn missing_files_and_the_file_manager_wait_for_the_disk_off_the_window() {
+    let mut window = Window::open("off-thread", Window::silent());
+    let folder = Folder::new("off-thread-tones");
+    let files = own_tones(&folder);
+    window.add(files.clone(), false);
+    std::fs::remove_file(&files[1]).expect("a file of this test");
+    REVEALED.with(|seen| seen.borrow_mut().clear());
+    window.update(|player, window, cx| {
+        player.reveal = record_reveal;
+        player.playlist.select_only(&[0]);
+        player.list_command(ListCommand::ShowInFiles, window, cx);
+        player.list_command(ListCommand::RemoveMissing, window, cx);
+        assert!(REVEALED.with(|seen| seen.borrow().is_empty()));
+        assert_eq!(player.playlist.len(), 3, "not asked on this thread");
+    });
+    window.settle();
+    assert_eq!(window.read(|player| player.playlist.len()), 2);
+    assert_eq!(REVEALED.with(|seen| seen.borrow().len()), 1);
+}
+
+/// A bin that takes the first file and then gives up.
+fn bin_stops_after_one(files: &[PathBuf]) -> anyhow::Result<()> {
+    assert!(files.iter().all(|file| file.is_file()), "{files:?}");
+    std::fs::remove_file(&files[0])?;
+    anyhow::bail!("in use")
+}
+
+#[test]
+fn a_bin_that_fails_part_way_takes_out_the_rows_that_went() {
+    let mut window = Window::open("bin-part", Window::silent());
+    let folder = Folder::new("bin-part-tones");
+    window.add(own_tones(&folder), false);
+    let album = folder.0.join("album");
+    std::fs::create_dir(&album).expect("a folder of this test");
+    window.update(|player, _, cx| {
+        player.to_bin = bin_stops_after_one;
+        player.playlist.append(vec![crate::playlist::Entry::new(
+            crate::playlist::Location::File(album.clone()),
+            crate::media::TrackMeta::default(),
+        )]);
+        let ids: Vec<u64> = player.playlist.entries().iter().map(|e| e.id()).collect();
+        let deletion = player.playlist.deletion_of(&[ids[0], ids[1], ids[3]]);
+        player.delete_from_disk(deletion, None, cx);
+    });
+    window.wait(100);
+    assert!(album.is_dir());
+    assert_eq!(window.read(|player| player.playlist.len()), 3);
+    let notice = window.read(|player| player.notice.clone().map(|(line, _)| line));
+    assert!(
+        notice
+            .as_deref()
+            .is_some_and(|line| line.contains("1 file went there")),
+        "{notice:?}"
+    );
+}
+
+/// A file of several songs played before its tags were read is its first
+/// song once they are: its plays and resume go by that key.
+#[test]
+fn a_song_file_started_unread_takes_the_key_of_its_first_song() {
+    let mut window = Window::open("unread-song", Window::silent());
+    add_rows_only(&mut window, three_tones());
+    window.update(|player, _, cx| {
+        player.start(0, crate::playlist::Advance::User);
+        let id = player.playlist.entries()[0].id();
+        let songs = (0..2)
+            .map(|n| (Some(n), crate::media::TrackMeta::default()))
+            .collect();
+        player.read_buffer.insert(0, (id, songs));
+        player.read_throttle = Default::default();
+        player.drive_reader(cx);
+        let key = player.playlist.entries()[0].key();
+        assert!(key.ends_with("::1"), "{key}");
+        assert_eq!(player.track.as_ref().expect("a track").key(), key);
+        assert_eq!(player.listening.as_ref().expect("counted").key, key);
+    });
+}
+
+#[test]
+fn repeat_one_passes_over_a_track_that_fails_on_its_own() {
+    let settings = Settings {
+        repeat: Repeat::One,
+        ..Window::silent()
+    };
+    let mut window = Window::open("repeat-one-fails", settings);
+    let folder = Folder::new("repeat-one-tones");
+    let files = own_tones(&folder);
+    window.add(files.clone(), false);
+    std::fs::remove_file(&files[0]).expect("a file of this test");
+    window.update(|player, _, _| {
+        player.playlist.set_current(0);
+        player.advance(crate::playlist::Advance::TrackEnd);
+    });
+    for _ in 0..100 {
+        window.wait(20);
+        if window.read(|player| player.engine.status() == Status::Playing) {
+            break;
+        }
+    }
+    let current = window.read(|player| player.playlist.current().map(|(index, _)| index));
+    assert_eq!(current, Some(1));
+    window.act(Stop);
+}
+
+/// A year no tag format reads is refused at Save, and nothing is written.
+#[test]
+fn file_info_refuses_a_year_that_is_no_date() {
+    let mut window = Window::open_in_root("tags-year-refused", Window::silent());
+    let path = tagged("tags-year-refused.flac", "Obijmy", "Kalyna Drift");
+    open_tags_for(&mut window, std::slice::from_ref(&path));
+    for wrong in ["circa 1990", "05.06.2008", "2008-13", "08"] {
+        type_tag(&mut window, "Year", wrong);
+        on_tags(&mut window, |tags, window, cx| tags.save(false, window, cx));
+        let (cx, view) = tag_window(&mut window);
+        assert_eq!(
+            view.read_with(&cx, |tags, _| tags.line()).as_deref(),
+            Some("Year must be YYYY, YYYY-MM or YYYY-MM-DD"),
+            "{wrong}"
+        );
+    }
+    assert_eq!(crate::tags::read(&path).unwrap().year, None);
+}
+
+/// A writer that finds every file held.
+fn in_use(_: &std::path::Path, _: &crate::tags::Edit) -> Result<(), crate::tags::Error> {
+    Err(crate::tags::Error::InUse)
+}
+
+fn title_edit(title: &str) -> crate::tags::Edit {
+    crate::tags::Edit {
+        title: crate::tags::Change::Set(title.into()),
+        ..Default::default()
+    }
+}
+
+/// A file another program holds is said to be in use; only the player's own
+/// track waits for the end of it.
+#[test]
+fn a_file_in_use_waits_only_when_the_player_holds_it() {
+    let mut window = Window::open_in_root("tags-in-use", Window::silent());
+    let path = tagged("tags-in-use.flac", "Before", "Kalyna Drift");
+    window.add(vec![path.clone()], false);
+    window.update(|player, _, _| player.write_tags = in_use);
+    select_rows(&mut window, &[0]);
+    window.act(OpenFileInfo);
+    type_tag(&mut window, "Title", "After");
+    on_tags(&mut window, |tags, window, cx| tags.save(false, window, cx));
+    let (cx, view) = tag_window(&mut window);
+    assert_eq!(
+        view.read_with(&cx, |tags, _| tags.line()).as_deref(),
+        Some("tags-in-use.flac is in use by another program: close it there, then save again")
+    );
+    assert!(view.read_with(&cx, |tags, _| tags.is_dirty()));
+    assert!(window.read(|player| player.pending_tags.is_empty()));
+
+    window.add(vec![path], true);
+    window.wait(300);
+    assert!(window.read(|player| player.engine.status() == Status::Playing));
+    on_tags(&mut window, |tags, window, cx| tags.save(false, window, cx));
+    assert_eq!(window.read(|player| player.pending_tags.len()), 1);
+    window.act(Stop);
+}
+
+static TRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn always_in_use(_: &std::path::Path, _: &crate::tags::Edit) -> Result<(), crate::tags::Error> {
+    TRIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Err(crate::tags::Error::InUse)
+}
+
+/// A waiting edit of a file that stays in use is tried after longer and
+/// longer pauses, and given up with a notice.
+#[test]
+fn a_waiting_edit_backs_off_and_is_given_up() {
+    let mut window = Window::open("tags-give-up", Window::silent());
+    let path = tagged("tags-give-up.flac", "Before", "Kalyna Drift");
+    window.update(|player, _, cx| {
+        player.write_tags = always_in_use;
+        player.queue_tags(vec![(1, path.clone(), title_edit("After"))]);
+        player.retry_pending_tags(cx);
+    });
+    for _ in 0..10 {
+        window.wait(20);
+    }
+    let pause = window.read(|player| {
+        let waiting = &player.pending_tags[0];
+        waiting.not_before.map(|at| at - std::time::Instant::now())
+    });
+    assert!(pause.is_some_and(|pause| pause > Duration::from_millis(500)));
+    for _ in 0..20 {
+        window.update(|player, _, cx| {
+            player.tags_retry_at = None;
+            for waiting in &mut player.pending_tags {
+                waiting.not_before = None;
+            }
+            player.retry_pending_tags(cx);
+        });
+        for _ in 0..3 {
+            window.wait(20);
+        }
+    }
+    assert!(window.read(|player| player.pending_tags.is_empty()));
+    assert_eq!(TRIES.load(std::sync::atomic::Ordering::SeqCst), 6);
+    let notice = window.read(|player| player.notice.clone().map(|(line, _)| line));
+    assert_eq!(
+        notice.as_deref(),
+        Some("tags-give-up.flac is in use by another program: close it there, then save again")
+    );
+}
+
+/// Two edits of a file that waits are one, the later one winning: written
+/// apart, a retry could put the older values back.
+#[test]
+fn edits_waiting_for_one_file_are_joined() {
+    let mut window = Window::open("tags-joined", Window::silent());
+    let path = tagged("tags-joined.flac", "Before", "Kalyna Drift");
+    window.update(|player, _, cx| {
+        let artist = crate::tags::Edit {
+            artist: crate::tags::Change::Set("Okean Elzy".into()),
+            ..title_edit("First")
+        };
+        player.queue_tags(vec![(1, path.clone(), artist)]);
+        player.queue_tags(vec![(1, path.clone(), title_edit("Second"))]);
+        assert_eq!(player.pending_tags.len(), 1);
+        player.retry_pending_tags(cx);
+    });
+    for _ in 0..10 {
+        window.wait(20);
+    }
+    let fields = crate::tags::read(&path).unwrap();
+    assert_eq!(fields.title.as_deref(), Some("Second"));
+    assert_eq!(fields.artist.as_deref(), Some("Okean Elzy"));
+}
+
+/// File info shows the ReplayGain of an APE tag beside the ID3v2 one, where
+/// MP3Gain writes it and the engine reads it.
+#[test]
+fn replay_gain_is_read_from_every_tag() {
+    use lofty::prelude::*;
+    use lofty::tag::{ItemKey, Tag, TagType};
+    let mut args = fixtures::tone(44_100, 1.);
+    args.extend(["-c:a", "libmp3lame"].map(String::from));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let folder = Folder::new("replay-gain-tags");
+    let path = folder.0.join("Obijmy.mp3");
+    std::fs::copy(fixtures::make("replay-gain-ape.mp3", &args), &path).unwrap();
+    let mut ape = Tag::new(TagType::Ape);
+    ape.insert_text(ItemKey::ReplayGainTrackGain, "-6.50 dB".into());
+    ape.save_to_path(&path, lofty::config::WriteOptions::new())
+        .unwrap();
+    let entry = crate::playlist::Entry::new(
+        crate::playlist::Location::File(path),
+        crate::media::TrackMeta::default(),
+    );
+    let told = super::tag_window::describe(
+        super::tag_window::Spec::of(&entry),
+        None,
+        crate::trash::move_to_bin,
+    );
+    assert_eq!(told["replaygain-track"], "-6.50 dB");
+}
+
+type WeakPicture = std::sync::Weak<gpui_kit::RenderImage>;
+
+fn alive(pictures: &[WeakPicture]) -> usize {
+    pictures
+        .iter()
+        .filter(|picture| picture.upgrade().is_some())
+        .count()
+}
+
+/// The two pictures the title glass holds: the square and the preview.
+fn title_pictures(window: &mut Window) -> Vec<WeakPicture> {
+    window.read(|player| {
+        let cover = player.title_cover.as_ref().and_then(|(_, c)| c.as_ref());
+        cover.map_or_else(Vec::new, |cover| {
+            [&cover.square, &cover.preview]
+                .map(std::sync::Arc::downgrade)
+                .into()
+        })
+    })
+}
+
+/// BS47: a cover shown is freed when the next takes its place, so a long
+/// session over many albums holds one cover, not every one it has shown.
+#[test]
+fn covers_shown_in_turn_are_freed_as_the_next_comes() {
+    let mut window = Window::open("cover-memory", Window::silent());
+    let mut files: Vec<PathBuf> = (0..6u8)
+        .map(|n| {
+            let cover = png_bytes(400, 400, n * 40);
+            with_cover(&format!("cover-memory-{n}.flac"), Some(&cover))
+        })
+        .collect();
+    files.push(with_cover("cover-memory-bare.flac", None));
+    window.add(files, true);
+    window.wait(300);
+    let mut shown = Vec::new();
+    for n in 0..6 {
+        if n > 0 {
+            window.act(Next);
+        }
+        assert_eq!(wait_for_title_cover(&mut window), Some(true));
+        window.draw();
+        shown.extend(title_pictures(&mut window));
+    }
+    assert_eq!(shown.len(), 12);
+    assert_eq!(alive(&shown), 2, "only the cover in the glass is held");
+    window.act(Next);
+    assert_eq!(wait_for_title_cover(&mut window), Some(false));
+    window.draw();
+    assert_eq!(alive(&shown), 0, "a track with none holds none");
+}
+
+#[test]
+fn the_card_keeps_no_cover_it_no_longer_shows() {
+    let mut app = TestAppContext::single();
+    app.update(|cx| {
+        gpui_kit::init(cx);
+        super::theme::apply(cx);
+    });
+    let picture = |shade| {
+        super::picture::decode(&png_bytes(80, 80, shade), super::picture::CARD_PIXELS)
+            .expect("a picture")
+    };
+    let first = picture(10);
+    let shown = vec![std::sync::Arc::downgrade(&first)];
+    let text = card_text(Some(1), 2, &Default::default(), None, "Obijmy.flac");
+    let handle = app.add_window(move |_, _| Card {
+        text,
+        cover: Some(first),
+        scale: 1.,
+    });
+    let cx = VisualTestContext::from_window(*handle, &app);
+    cx.run_until_parked();
+    let second = picture(200);
+    handle
+        .update(&mut app, |card, _, cx| {
+            card.cover = Some(second);
+            cx.notify();
+        })
+        .expect("the card");
+    cx.run_until_parked();
+    assert_eq!(alive(&shown), 0);
+}
+
+fn close_tags(window: &mut Window) {
+    let (handle, _) = window
+        .read(|player| player.tag_window.clone())
+        .expect("a File info window");
+    handle
+        .update(&mut window._app, |_, window, _| window.remove_window())
+        .expect("it is open");
+    window.settle();
+    window.wait(50);
+}
+
+/// The picture the cover area draws, once it is decoded.
+fn drawn_cover(window: &mut Window) -> WeakPicture {
+    for _ in 0..100 {
+        let (cx, view) = tag_window(window);
+        let picture = view.read_with(&cx, |tags, _| tags.drawn_cover());
+        if let Some(picture) = picture {
+            return std::sync::Arc::downgrade(&picture);
+        }
+        window.wait(20);
+    }
+    panic!("the cover was not drawn");
+}
+
+#[test]
+fn file_info_frees_a_cover_picture_when_it_is_replaced_or_closed() {
+    let mut window = Window::open_in_root("cover-release", Window::silent());
+    let path = with_cover("cover-release.flac", Some(&png_bytes(64, 64, 10)));
+    open_tags_for(&mut window, std::slice::from_ref(&path));
+    let own = vec![drawn_cover(&mut window)];
+    on_tags(&mut window, |tags, _, cx| tags.remove_cover(cx));
+    assert_eq!(alive(&own), 0, "removed");
+    let folder = Folder::new("cover-release-picture");
+    let picture = folder.0.join("new.png");
+    std::fs::write(&picture, png_bytes(900, 900, 90)).unwrap();
+    *PICKED.lock().unwrap() = Some(picture);
+    on_tags(&mut window, |tags, _, cx| {
+        tags.pick_image = pick_the_prepared_file;
+        tags.choose_cover(cx);
+    });
+    let replaced = vec![drawn_cover(&mut window)];
+    let side = replaced[0].upgrade().expect("shown").size(0).width.0;
+    assert_eq!(side, super::picture::FILE_INFO_PIXELS as i32, "scaled down");
+    close_tags(&mut window);
+    assert_eq!(alive(&replaced), 0, "the window is gone");
+}
+
+#[test]
+fn found_cover_pictures_go_with_their_window() {
+    let (mut window, _, _) = covers_window("cover-release-found", None);
+    search_with(&mut window, Ok(COVERED));
+    assert_eq!(found_cover(&mut window), "filled");
+    let (cx, view) = tag_window(&mut window);
+    let offered = view.read_with(&cx, |tags, _| tags.offered_picture());
+    let mut shown = vec![std::sync::Arc::downgrade(&offered.expect("decoded"))];
+    drop(view);
+    shown.push(drawn_cover(&mut window));
+    close_tags(&mut window);
+    assert_eq!(alive(&shown), 0);
+    // One window at a time: it holds the audio device.
+    drop(window);
+
+    let (mut window, _, _) = covers_table("cover-release-table");
+    find_for_all(&mut window);
+    wait_for_table(&mut window);
+    assert!(table_covers(&mut window).contains(&"ready"));
+    let (cx, view) = tag_window(&mut window);
+    let rows: Vec<WeakPicture> = view.read_with(&cx, |tags, _| {
+        let pictures = tags.table_pictures();
+        pictures.iter().map(std::sync::Arc::downgrade).collect()
+    });
+    assert!(!rows.is_empty());
+    drop(view);
+    close_tags(&mut window);
+    assert_eq!(alive(&rows), 0);
+}
+
+/// Spec 3, BS53: with the playlist and the equalizer hidden the window is
+/// short: the preview shrinks into it.
+#[test]
+fn the_cover_preview_fits_a_window_with_no_playlist() {
+    let mut window = Window::open(
+        "preview-fit",
+        Settings {
+            show_playlist: false,
+            show_equalizer: false,
+            ..Window::silent()
+        },
+    );
+    let side = window.read(|player| player.cover_preview_side());
+    // It starts 83 units down the window.
+    assert!(83. + side < layout::SECTIONS_TOP, "{side}");
+    assert!(side > 80., "still a preview: {side}");
+    window.update(|player, _, _| player.settings.show_playlist = true);
+    assert_eq!(window.read(|player| player.cover_preview_side()), 250.);
+}
+
+/// Spec 3: the preview hides when the pointer leaves, also when it left
+/// while there was no cover to leave.
+#[test]
+fn a_cover_that_went_away_forgets_the_pointer() {
+    let mut window = Window::open("preview-stale", Window::silent());
+    window.add(
+        vec![
+            with_cover("preview-stale-a.flac", Some(&png_bytes(80, 80, 60))),
+            with_cover("preview-stale-b.flac", None),
+        ],
+        true,
+    );
+    window.wait(300);
+    assert_eq!(wait_for_title_cover(&mut window), Some(true));
+    let (x, y) = glass_point(4. + 22., 3. + 22.);
+    window.hover(x, y);
+    window.draw();
+    assert!(window.read(|player| player.cover_hover));
+    window.act(Next);
+    assert_eq!(wait_for_title_cover(&mut window), Some(false));
+    window.draw();
+    assert!(!window.read(|player| player.cover_hover));
+    window.hover(x + 200., y);
+    window.act(Previous);
+    assert_eq!(wait_for_title_cover(&mut window), Some(true));
+    window.draw();
+    assert!(!window.read(|player| player.cover_hover), "no preview");
+}
+
+fn last_run() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let run = super::tag_window::lookup_table::LAST_CANCEL.lock().unwrap();
+    run.clone().expect("a batch ran")
+}
+
+/// Spec 6.1: online only for what the user asked: a closed window asks no
+/// more, also when it is replaced by one for other tracks.
+#[test]
+fn closing_file_info_calls_off_what_it_still_runs() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (mut window, _) = table_window("table-closed");
+    find_for_all(&mut window);
+    wait_for_table(&mut window);
+    let run = last_run();
+    let closed = {
+        let (cx, view) = tag_window(&mut window);
+        view.read_with(&cx, |tags, _| tags.closed_flag())
+    };
+    assert!(!run.load(SeqCst) && !closed.load(SeqCst));
+    select_rows(&mut window, &[1]);
+    window.act(OpenFileInfo);
+    window.wait(150);
+    assert!(run.load(SeqCst), "the batch");
+    assert!(closed.load(SeqCst), "the lookup and the cover loads");
+    let closed = {
+        let (cx, view) = tag_window(&mut window);
+        view.read_with(&cx, |tags, _| tags.closed_flag())
+    };
+    close_tags(&mut window);
+    assert!(closed.load(SeqCst));
+}
+
+#[test]
+fn an_older_search_cannot_change_a_newer_table() {
+    use crate::lookup::batch::Outcome;
+    let (mut window, _) = table_window("table-stale");
+    find_for_all(&mut window);
+    wait_for_table(&mut window);
+    let old = last_run();
+    on_tags(&mut window, |tags, _, cx| tags.back(cx));
+    on_tags(&mut window, |tags, window, cx| tags.find_info(window, cx));
+    wait_for_table(&mut window);
+    let before = table(&mut window);
+    on_tags(&mut window, move |tags, _, cx| {
+        tags.hear(&old, vec![(0, Outcome::Failed("too late".into()))], cx)
+    });
+    assert_eq!(table(&mut window), before);
+}
+
+fn offers(window: &mut Window) -> Vec<(String, String, bool)> {
+    let (cx, view) = tag_window(window);
+    view.read_with(&cx, |tags, _| tags.offers_summary())
+}
+
+#[test]
+fn a_save_forgets_the_pick_so_another_candidate_clears_nothing_saved() {
+    let mut window = Window::open_in_root("find-info-saved", Window::silent());
+    let path = tagged("find-info-saved.flac", "Obijmy", "Kalyna Drift");
+    open_tags_for(&mut window, std::slice::from_ref(&path));
+    search_with(&mut window, Ok(FOUND));
+    save_tags(&mut window);
+    assert_eq!(offers(&mut window), [], "no ticks under the saved fields");
+    let (cx, view) = tag_window(&mut window);
+    assert_eq!(view.read_with(&cx, |tags, _| tags.pick_note_text()), None);
+    on_tags(&mut window, |tags, window, cx| tags.pick(1, window, cx));
+    assert_eq!(tag_text(&mut window, "Album"), "Gloria", "offered, not put");
+    assert_eq!(tag_text(&mut window, "Genre"), "rock");
+    assert_eq!(tag_text(&mut window, "Track"), "3");
+    assert!(offers(&mut window).iter().any(|offer| offer.1 == "Live"));
+    // A search that finds nothing leaves no offers from the one before.
+    search_with(&mut window, Ok(r#"{"recordings": []}"#));
+    assert_eq!(offers(&mut window), []);
+    assert_eq!(view.read_with(&cx, |tags, _| tags.pick_note_text()), None);
+}
+
+#[test]
+fn a_field_corrected_by_hand_stays_when_another_candidate_is_picked() {
+    let mut window = Window::open_in_root("find-info-corrected", Window::silent());
+    let path = tagged("find-info-corrected.flac", "Obijmy", "Kalyna Drift");
+    open_tags_for(&mut window, std::slice::from_ref(&path));
+    search_with(&mut window, Ok(FOUND));
+    type_tag(&mut window, "Album", "Gloria (remaster)");
+    on_tags(&mut window, |tags, window, cx| {
+        tags.tick_offer(0, true, window, cx)
+    });
+    on_tags(&mut window, |tags, window, cx| tags.pick(1, window, cx));
+    assert_eq!(tag_text(&mut window, "Album"), "Gloria (remaster)");
+    assert_eq!(tag_text(&mut window, "Year"), "2012", "not touched by hand");
+    assert_eq!(
+        tag_text(&mut window, "Artist"),
+        "Kalyna Drift",
+        "a tick is the pick's: it goes back"
+    );
+}
+
+#[test]
+fn a_cover_removed_by_hand_is_not_put_back_by_another_match() {
+    let (mut window, _, _) = covers_window("found-cover-removed", None);
+    search_with(&mut window, Ok(COVERED));
+    assert_eq!(found_cover(&mut window), "filled");
+    on_tags(&mut window, |tags, _, cx| tags.remove_cover(cx));
+    on_tags(&mut window, |tags, window, cx| tags.pick(1, window, cx));
+    assert_eq!(found_cover(&mut window), "offered");
+    assert_eq!(cover_kind(&mut window), "none");
+}
+
+#[test]
+fn tracks_with_one_cover_hold_one_copy_of_it() {
+    let mut window = Window::open_in_root("cover-copies", Window::silent());
+    let shared = png_bytes(48, 48, 20);
+    let files = [
+        with_cover("cover-copies-a.flac", Some(&shared)),
+        with_cover("cover-copies-b.flac", Some(&shared)),
+        with_cover("cover-copies-c.flac", Some(&png_bytes(48, 48, 200))),
+    ];
+    open_tags_for(&mut window, &files);
+    let (cx, view) = tag_window(&mut window);
+    assert_eq!(view.read_with(&cx, |tags, _| tags.cover_copies()), 2);
+    assert_eq!(cover_kind(&mut window), "several");
+}
+
+static CLIPBOARD_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn an_empty_clipboard(_: &gpui_kit::App) -> Option<Vec<u8>> {
+    CLIPBOARD_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    None
+}
+
+#[test]
+fn the_clipboard_is_read_only_when_paste_is_pressed() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut window = Window::open_in_root("paste-empty", Window::silent());
+    let path = with_cover("paste-empty.flac", None);
+    open_tags_for(&mut window, std::slice::from_ref(&path));
+    CLIPBOARD_READS.store(0, SeqCst);
+    on_tags(&mut window, |tags, _, cx| {
+        tags.read_clipboard = an_empty_clipboard;
+        cx.notify();
+    });
+    assert_eq!(CLIPBOARD_READS.load(SeqCst), 0, "drawing reads nothing");
+    on_tags(&mut window, |tags, _, cx| tags.paste_cover(cx));
+    assert_eq!(CLIPBOARD_READS.load(SeqCst), 1);
+    let (cx, view) = tag_window(&mut window);
+    assert_eq!(
+        view.read_with(&cx, |tags, _| tags.line()).as_deref(),
+        Some("No picture on the clipboard. Copy a picture, then press Paste.")
+    );
+}
+
+static QUITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn count_quit(_: &mut gpui_kit::App) {
+    QUITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn quits() -> usize {
+    QUITS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn tags_open(window: &mut Window) -> bool {
+    window
+        .read(|player| player.tag_window.clone())
+        .is_some_and(|(handle, _)| handle.update(&mut window._app, |_, _, _| ()).is_ok())
+}
+
+#[test]
+fn quit_with_typed_tags_asks_first_as_close_does() {
+    let mut window = Window::open_in_root("quit-ask", Window::silent());
+    QUITS.store(0, std::sync::atomic::Ordering::SeqCst);
+    window.update(|player, _, _| player.quit_app = count_quit);
+    let path = tagged("quit-ask.flac", "Kept Title", "Kalyna Drift");
+    open_tags_for(&mut window, std::slice::from_ref(&path));
+    window.act(Quit);
+    assert_eq!(quits(), 1, "nothing typed: it quits at once");
+
+    type_tag(&mut window, "Title", "Typed Title");
+    window.act(Quit);
+    assert!(tags_asking(&mut window), "it asks");
+    answer_tags(&mut window, "answer Cancel");
+    assert!(!tags_asking(&mut window));
+    assert_eq!(quits(), 1, "cancelled");
+    assert!(tags_open(&mut window));
+
+    // Cmd+Q in File info itself, and the close button of a player that has
+    // no tray to hide into.
+    let (mut cx, view) = tag_window(&mut window);
+    drop(view);
+    cx.dispatch_action(Quit);
+    window.settle();
+    answer_tags(&mut window, "answer Cancel");
+    window.update(|player, window, cx| {
+        player.has_tray = false;
+        player.close(window, cx);
+    });
+    assert!(tags_asking(&mut window));
+    answer_tags(&mut window, "answer Don't save");
+    window.wait(50);
+    assert_eq!(quits(), 2);
+    assert!(!tags_open(&mut window));
+    assert_eq!(
+        crate::tags::read(&path).unwrap().title.as_deref(),
+        Some("Kept Title")
+    );
+
+    window.act(OpenFileInfo);
+    type_tag(&mut window, "Title", "Saved Title");
+    window.act(Quit);
+    answer_tags(&mut window, "answer Save");
+    for _ in 0..100 {
+        window.wait(20);
+        if quits() == 3 {
+            break;
+        }
+    }
+    assert_eq!(quits(), 3, "saved, then quit");
+    assert_eq!(
+        crate::tags::read(&path).unwrap().title.as_deref(),
+        Some("Saved Title")
+    );
+}
+
+#[test]
+fn quit_waits_for_the_files_being_written() {
+    let mut window = Window::open_in_root("quit-saving", Window::silent());
+    QUITS.store(0, std::sync::atomic::Ordering::SeqCst);
+    window.update(|player, _, _| player.quit_app = count_quit);
+    let path = tagged("quit-saving.flac", "Before", "Kalyna Drift");
+    open_tags_for(&mut window, std::slice::from_ref(&path));
+    type_tag(&mut window, "Title", "After");
+    on_tags(&mut window, |tags, window, cx| {
+        tags.save(false, window, cx);
+        tags.request_leave(super::tag_window::Leave::Quit, window, cx);
+        assert_eq!(quits(), 0, "not before the file is written");
+    });
+    assert_eq!(quits(), 1);
+    assert_eq!(
+        crate::tags::read(&path).unwrap().title.as_deref(),
+        Some("After")
+    );
 }

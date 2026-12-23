@@ -276,7 +276,12 @@ pub const TOPICS: [Topic; 37] = [
         "Minimizes the window.",
         &["minimize"],
     ),
-    topic("quit", "quit", "Quits the player.", &["quit"]),
+    topic(
+        "quit",
+        "quit",
+        "Quits the player. Refused while File info holds changes that aren't saved.",
+        &["quit"],
+    ),
     topic(
         "update",
         "update check | install",

@@ -26,6 +26,8 @@ pub enum Request {
     Show,
     Quit,
     Playback(Playback),
+    /// The system media panel's slider: seconds into the track.
+    Seek(f64),
     Open(Open),
 }
 

@@ -20,7 +20,51 @@ pub mod musicbrainz;
 use musicbrainz::{Candidate, Client, Query, Source};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+/// How much of a wait passes between two looks at whether it was called off.
+const WAIT_STEP: Duration = Duration::from_millis(100);
+
+/// `pause`, ending early once `cancel` is set: a service may ask for a wait of
+/// half a minute, and nobody waits for a search whose window is closed.
+pub fn cancellable<'a>(
+    cancel: &'a AtomicBool,
+    pause: &'a dyn Fn(Duration),
+) -> impl Fn(Duration) + 'a {
+    move |mut left| {
+        while !left.is_zero() && !cancel.load(Ordering::Acquire) {
+            let step = left.min(WAIT_STEP);
+            pause(step);
+            left -= step;
+        }
+    }
+}
+
+/// A client that asks nothing once the search is called off, so neither a
+/// next step nor a retry goes out.
+struct Unless<'a, T: ?Sized> {
+    cancel: &'a AtomicBool,
+    client: &'a T,
+}
+
+impl Client for Unless<'_, dyn Client + '_> {
+    fn get(&self, url: &str) -> Result<String, musicbrainz::Error> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(musicbrainz::Error::Cancelled);
+        }
+        self.client.get(url)
+    }
+}
+
+impl acoustid::Client for Unless<'_, dyn acoustid::Client + '_> {
+    fn lookup(&self, print: &fingerprint::Fingerprint) -> Result<String, acoustid::Error> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(acoustid::Error::Cancelled);
+        }
+        self.client.lookup(print)
+    }
+}
 
 /// A track's sound listened to: its fingerprint, from the file at the path.
 pub type Listener =
@@ -108,11 +152,14 @@ pub struct Hooks<'a> {
     /// A service is busy and the lookup is waiting to try again.
     pub busy: &'a dyn Fn(),
     pub stage: &'a dyn Fn(Stage),
+    /// Set to call the lookup off: nothing more is read or asked.
+    pub cancel: &'a AtomicBool,
 }
 
 /// Look the track at `path` up: by its sound when `sound` is given, and by
 /// the `query` as `text` says. Candidates come back by sound first. An error
-/// only when nothing was found and a request failed.
+/// only when nothing was found and a request failed, or the lookup was called
+/// off.
 pub fn find(
     path: &Path,
     query: Option<&Query>,
@@ -121,10 +168,14 @@ pub fn find(
     text: TextSearch,
     hooks: &Hooks,
 ) -> Result<Found, musicbrainz::Error> {
+    let musicbrainz: &dyn Client = &Unless {
+        cancel: hooks.cancel,
+        client: musicbrainz,
+    };
     let mut note = None;
     let mut failure = None;
     let mut candidates = Vec::new();
-    if let Some(sound) = sound {
+    if let Some(sound) = sound.filter(|_| !hooks.cancel.load(Ordering::Acquire)) {
         match recognise(path, musicbrainz, sound, hooks) {
             Ok(found) => candidates = found,
             Err(Trouble::Quiet) => {}
@@ -157,6 +208,9 @@ pub fn find(
     }
     musicbrainz::collapse_identical(&mut candidates);
     keep_room_for_names(&mut candidates);
+    if candidates.is_empty() && hooks.cancel.load(Ordering::Acquire) {
+        return Err(musicbrainz::Error::Cancelled);
+    }
     if candidates.is_empty()
         && let Some(error) = failure
     {
@@ -208,8 +262,13 @@ fn recognise(
         Trouble::Quiet
     })?;
     (hooks.stage)(Stage::Searching);
-    let recordings = acoustid::recognise_patiently(&*sound.client, &print, hooks.pause, hooks.busy)
+    let acoustid = Unless {
+        cancel: hooks.cancel,
+        client: &*sound.client,
+    };
+    let recordings = acoustid::recognise_patiently(&acoustid, &print, hooks.pause, hooks.busy)
         .map_err(|error| match error {
+            acoustid::Error::Cancelled => Trouble::Quiet,
             acoustid::Error::InvalidKey => {
                 log::warn!("AcoustID refused the client key");
                 Trouble::Note(Note::NoSound)

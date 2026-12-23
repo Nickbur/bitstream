@@ -516,7 +516,7 @@ fn prepare(scenario: Scenario, root: &Path, write_music: WriteMusic) -> Result<S
     if rows.len() < start.play.map_or(0, |row| row + 1) {
         bail!("scenario {}: no row to play", scenario.name());
     }
-    store::write(
+    crate::config::write_atomic(
         &crate::config::playlist_path(&data_dir),
         &store::to_json(&rows, &crate::playlist::Round::default())?,
     )?;

@@ -503,7 +503,7 @@ impl Chain {
             Ok(part.source)
         } else {
             drop(part);
-            upcoming.into_source(self.rate)
+            upcoming.into_source(self.rate, &self.cancel)
         };
         match source {
             Ok(source) => {
@@ -648,8 +648,10 @@ fn glide(samples: &mut [f32], channels: usize, mut level: f32, gain: f32, rate: 
 
 impl Upcoming {
     /// The source opened ahead, or opened now when it isn't ready; music
-    /// that is synthesized renders at `rate`.
-    fn into_source(self, rate: u32) -> Result<Decoder, LoadError> {
+    /// that is synthesized renders at `rate`. One opened now is a station
+    /// (never opened ahead) or a file that wasn't ready: `cancel` lets a
+    /// Stop or another track cut its connecting short.
+    fn into_source(self, rate: u32, cancel: &Arc<AtomicBool>) -> Result<Decoder, LoadError> {
         if let Some(opened) = self.opened {
             return opened;
         }
@@ -658,6 +660,6 @@ impl Upcoming {
         {
             return opened;
         }
-        Decoder::open(&self.track.input, None, rate)
+        Decoder::open(&self.track.input, Some(cancel.clone()), rate)
     }
 }

@@ -20,7 +20,7 @@ use gpui_kit::*;
 use outside::{Answer, Call, Show};
 use serde_json::{Map, Value};
 use showing::{STEP, Slow, Step};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 /// How long an answer waits for the engine at the most: a slow station then
@@ -52,6 +52,11 @@ enum Reply {
     When(Until),
     /// When work off the window's thread is done.
     Later(Receiver<Answer>),
+    /// When that work is done and then the engine has done its part: what was
+    /// told, with how it plays then.
+    Played(Receiver<Answer>),
+    /// The second half of `Played`.
+    Playing(Value),
 }
 
 /// What the main loop does for a command, since the player can't: bring the
@@ -65,6 +70,9 @@ pub struct Wants {
 /// The callers whose command is not done yet.
 #[derive(Default)]
 pub struct Callers {
+    /// Came while the window couldn't be reached: they wait for the next
+    /// look, so their callers are answered and not left to time out.
+    unreached: Vec<Call<Command>>,
     /// Not begun: the player is still loading its last track.
     queued: Vec<(Call<Command>, Instant)>,
     /// Begun, not answered.
@@ -75,6 +83,33 @@ pub struct Callers {
 }
 
 impl Callers {
+    /// `serve` in the window `handle`. The system holds a window for a
+    /// moment while its menu is open or, on Windows, while its frame is
+    /// dragged, and an update can't reach it then: what came waits for the
+    /// next look instead of being dropped unanswered.
+    pub fn serve_through(
+        &mut self,
+        handle: AnyWindowHandle,
+        player: &Entity<Player>,
+        calls: Vec<Call<Command>>,
+        cx: &mut impl AppContext,
+    ) -> Wants {
+        let mut waiting = std::mem::take(&mut self.unreached);
+        waiting.extend(calls);
+        let mut waiting = Some(waiting);
+        let served = handle.update(cx, |_, window, cx| {
+            let calls = waiting.take().unwrap_or_default();
+            player.update(cx, |player, cx| self.serve(calls, player, window, cx))
+        });
+        match served {
+            Ok(wants) => wants,
+            Err(_) => {
+                self.unreached = waiting.take().unwrap_or_default();
+                Wants::default()
+            }
+        }
+    }
+
     /// Carry out what came and answer whoever can be answered. The main loop
     /// calls it on every look.
     pub fn serve(
@@ -84,17 +119,32 @@ impl Callers {
         window: &mut Window,
         cx: &mut Context<Player>,
     ) -> Wants {
-        let now = Instant::now();
+        self.serve_at(Instant::now(), calls, player, window, cx)
+    }
+
+    /// `serve` as of `now`, so a test needn't sit out the waits.
+    pub(crate) fn serve_at(
+        &mut self,
+        now: Instant,
+        calls: Vec<Call<Command>>,
+        player: &mut Player,
+        window: &mut Window,
+        cx: &mut Context<Player>,
+    ) -> Wants {
         let mut wants = Wants::default();
-        self.queued
-            .extend(calls.into_iter().map(|call| (call, now)));
+        for call in calls {
+            match call.command.fault() {
+                Some(why) => call.answer(Answer::Misunderstood(why.into())),
+                None => self.queued.push((call, now)),
+            }
+        }
         let ready = player.loading != Some(Loading::Resume)
             || self
                 .queued
                 .first()
                 .is_some_and(|(_, since)| now.duration_since(*since) > PATIENCE);
         while ready && self.slow.is_none() && !self.queued.is_empty() {
-            let (call, since) = self.queued.remove(0);
+            let (call, _) = self.queued.remove(0);
             if call.show != Show::No && showing::shows(&call.command) {
                 wants.show = true;
                 player.show_part(&call.command, window, cx);
@@ -105,7 +155,9 @@ impl Callers {
                     step: Step::LeadIn(now + STEP),
                 });
             } else {
-                self.begin(call, since, &mut wants, player, window, cx);
+                // The wait for the engine counts from here, not from when the
+                // command arrived: it may have been held behind others.
+                self.begin(call, now, &mut wants, player, window, cx);
             }
         }
         if let Some(slow) = self.slow.take() {
@@ -122,13 +174,25 @@ impl Callers {
                 }
                 Reply::Later(answers) => match answers.try_recv() {
                     Ok(answer) => call.answer(answer),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    Err(TryRecvError::Empty) => {
                         self.begun.push((call, Reply::Later(answers), since));
                     }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => call.answer(
-                        Answer::Failed("The player dropped the work before it was done.".into()),
-                    ),
+                    Err(TryRecvError::Disconnected) => call.answer(dropped()),
                 },
+                Reply::Played(answers) => match answers.try_recv() {
+                    Ok(Answer::Done(told)) => self.begun.push((call, Reply::Playing(told), now)),
+                    Ok(answer) => call.answer(answer),
+                    Err(TryRecvError::Empty) => {
+                        self.begun.push((call, Reply::Played(answers), since));
+                    }
+                    Err(TryRecvError::Disconnected) => call.answer(dropped()),
+                },
+                Reply::Playing(mut told)
+                    if player.has_done(Until::Opened) || now.duration_since(since) > PATIENCE =>
+                {
+                    told["playing"] = Value::Object(player.playing());
+                    call.answer(Answer::Done(told));
+                }
                 waiting => self.begun.push((call, waiting, since)),
             }
         }
@@ -267,7 +331,7 @@ impl Player {
             Command::OpenList(file) => self.open_list_as_told(file, cx),
             Command::SaveList(file) => self.save_list_as_told(file, cx),
             Command::DeleteFiles(tracks) => self.delete_as_told(tracks, cx),
-            Command::Reveal(tracks) => self.reveal_as_told(tracks),
+            Command::Reveal(tracks) => self.reveal_as_told(tracks, cx),
             Command::Tags { tracks, cover } => self.tags_as_told(tracks, cover.as_deref(), cx),
             Command::SetTags(change) => self.set_tags_as_told(change, cx),
             Command::FindInfo(tracks) => self.find_info_as_told(tracks, cx),
@@ -282,10 +346,11 @@ impl Player {
                 Ok(Reply::Now(serde_json::json!({ "window": "minimized" })))
             }
             Command::Quit => {
+                self.may_quit(cx)?;
                 wants.quit = true;
                 Ok(Reply::Now(serde_json::json!({ "quitting": true })))
             }
-            Command::Update(update) => Ok(self.update_as_told(*update, cx)),
+            Command::Update(update) => self.update_as_told(*update, cx),
         }
     }
 
@@ -415,10 +480,18 @@ impl Player {
     }
 }
 
+fn dropped() -> Answer {
+    Answer::Failed("The player dropped the work before it was done.".into())
+}
+
 /// A job off the window's thread whose answer comes later: what it gives
 /// `told` goes to the caller.
 fn later(work: impl FnOnce(std::sync::mpsc::Sender<Answer>)) -> Reply {
+    Reply::Later(answers_of(work))
+}
+
+fn answers_of(work: impl FnOnce(std::sync::mpsc::Sender<Answer>)) -> Receiver<Answer> {
     let (told, answers) = std::sync::mpsc::channel();
     work(told);
-    Reply::Later(answers)
+    answers
 }

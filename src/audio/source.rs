@@ -227,7 +227,15 @@ impl Source {
             Loudness::default()
         } else {
             let tags = metadata(&context, stream);
-            replaygain::read(tags.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            let found = replaygain::read(tags.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            match input {
+                Input::File(path) | Input::Song(path, _)
+                    if found.track.is_none() && found.album.is_none() =>
+                {
+                    replaygain::of_file(path)
+                }
+                _ => found,
+            }
         };
         let codec_id = unsafe { (*av_stream.codecpar).codec_id };
         let live = live_input && info.duration.is_none();
@@ -266,12 +274,12 @@ impl Source {
         &self.loudness
     }
 
-    /// A station with no end: when it stops, the player connects again.
     /// The bytes of packets the blocks since the last call came from.
     pub fn take_packet_bytes(&mut self) -> u64 {
         std::mem::take(&mut self.packet_bytes)
     }
 
+    /// A station with no end: when it stops, the player connects again.
     pub fn is_live(&self) -> bool {
         self.live
     }
@@ -954,7 +962,9 @@ impl Kind {
         }
     }
 
-    /// One sample from its bytes, as -1..1.
+    /// One sample from its bytes, as -1..1. A float that isn't a number (a
+    /// damaged file) is silence: one NaN would stay in the equalizer's
+    /// filters and silence everything after it.
     pub fn read(self, bytes: &[u8]) -> f32 {
         match self {
             Kind::U8 => (f32::from(bytes[0]) - 128.) / 128.,
@@ -966,10 +976,14 @@ impl Kind {
                 i64::from_ne_bytes(bytes[..8].try_into().expect("8 bytes")) as f32
                     / 9_223_372_036_854_775_808.
             }
-            Kind::F32 => f32::from_ne_bytes(bytes[..4].try_into().expect("4 bytes")),
-            Kind::F64 => f64::from_ne_bytes(bytes[..8].try_into().expect("8 bytes")) as f32,
+            Kind::F32 => finite(f32::from_ne_bytes(bytes[..4].try_into().expect("4 bytes"))),
+            Kind::F64 => finite(f64::from_ne_bytes(bytes[..8].try_into().expect("8 bytes")) as f32),
         }
     }
+}
+
+fn finite(sample: f32) -> f32 {
+    if sample.is_finite() { sample } else { 0. }
 }
 
 /// Copy planes (one per channel) or one packed buffer of `kind` samples into
@@ -1090,6 +1104,18 @@ mod tests {
         assert_eq!(Kind::F32.read(&0.25f32.to_ne_bytes()), 0.25);
         assert_eq!(Kind::F64.read(&(-0.75f64).to_ne_bytes()), -0.75);
         assert_eq!(Kind::S64.size(), 8);
+    }
+
+    #[test]
+    fn a_float_sample_that_is_not_a_number_reads_as_silence() {
+        assert_eq!(Kind::F32.read(&f32::NAN.to_ne_bytes()), 0.);
+        assert_eq!(Kind::F32.read(&f32::INFINITY.to_ne_bytes()), 0.);
+        assert_eq!(Kind::F64.read(&f64::NEG_INFINITY.to_ne_bytes()), 0.);
+        assert_eq!(
+            Kind::F64.read(&1e300f64.to_ne_bytes()),
+            0.,
+            "too big for an f32"
+        );
     }
 
     #[test]

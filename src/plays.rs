@@ -29,18 +29,7 @@ pub struct Plays(BTreeMap<String, Play>);
 impl Plays {
     /// The plays kept so far; none when there is no file or it can't be read.
     pub fn load(path: &Path) -> Plays {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Plays::default(),
-            Err(e) => {
-                log::warn!("cannot read {}: {e}", path.display());
-                return Plays::default();
-            }
-        };
-        serde_json::from_str(&text).unwrap_or_else(|e| {
-            log::warn!("cannot parse {}: {e}", path.display());
-            Plays::default()
-        })
+        crate::config::read_data(path, |text| serde_json::from_str(text)).unwrap_or_default()
     }
 
     pub fn to_json(&self) -> Result<String> {
@@ -177,6 +166,8 @@ mod tests {
         assert_eq!(back.of("D:/Music/Vesna.mp3"), None);
         std::fs::write(&path, "[1, 2").expect("a temp file");
         assert_eq!(Plays::load(&path), Plays::default());
-        let _ = std::fs::remove_file(&path);
+        let aside = path.with_extension("json.damaged");
+        assert_eq!(std::fs::read_to_string(&aside).expect("kept"), "[1, 2");
+        let _ = std::fs::remove_file(aside);
     }
 }

@@ -96,6 +96,7 @@ pub fn run(
             pause,
             busy: &busy,
             stage: &stage,
+            cancel,
         };
         let found = find(
             &job.path,
@@ -118,6 +119,8 @@ pub fn run(
                     Outcome::Found(candidates)
                 }
             }
+            // Called off on the way: the row stays as not searched.
+            Err(musicbrainz::Error::Cancelled) => return,
             Err(error) => Outcome::Failed(error.to_string()),
         };
         (emit.borrow_mut())(index, outcome);
@@ -240,10 +243,11 @@ mod tests {
             &|_| {},
             &|_| {},
             &mut |index, outcome| {
-                seen.push((index, outcome));
-                if index == 1 {
+                // Pressed as the second track's answer comes in.
+                if index == 1 && !matches!(outcome, Outcome::Searching) {
                     cancel.store(true, Ordering::Release);
                 }
+                seen.push((index, outcome));
             },
         );
         assert_eq!(
@@ -264,6 +268,27 @@ mod tests {
             }
             Ok(r#"{"recordings": []}"#.into())
         }
+    }
+
+    #[test]
+    fn cancel_while_a_service_is_busy_asks_no_more_and_says_nothing_of_the_row() {
+        let client = BusyOnce(std::sync::atomic::AtomicBool::new(true));
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        run(
+            &[job("One"), job("Two")],
+            &client,
+            None,
+            &cancel,
+            &|_| {},
+            &|_| cancel.store(true, Ordering::Release),
+            &mut |index, outcome| seen.push((index, outcome)),
+        );
+        assert_eq!(
+            answers(seen),
+            [(0, Outcome::Busy)],
+            "no retry went out and the row was left as it was"
+        );
     }
 
     #[test]

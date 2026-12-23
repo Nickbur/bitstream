@@ -217,7 +217,8 @@ impl Player {
         self.settings_window = None;
         let player = cx.entity();
         let display = window.display(cx).map(|display| display.id());
-        let size = settings_window::window_size(self.settings.scale);
+        let room = settings_window::work_area(window, cx);
+        let size = settings_window::window_size(self.settings.scale, room);
         let opening = Opening::centered(display, size, cx);
         let options = WindowOptions {
             window_bounds: Some(opening.bounds),

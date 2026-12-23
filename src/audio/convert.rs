@@ -88,15 +88,25 @@ impl RateConverter {
         // ends where its sound does.
         let left = self.pending.len() / channels;
         let before = out.len();
-        Self::run(
-            resampler,
-            channels,
-            &mut self.pending,
-            &mut self.chunk,
-            Some(left),
-            out,
-        );
         let wanted = (left as f64 * self.ratio).ceil() as usize + resampler.output_delay();
+        let mut partial = left;
+        // A chunk's worth of output can fall short of the last frames plus
+        // the delay; another chunk of silence brings the rest out.
+        for _ in 0..2 {
+            Self::run(
+                resampler,
+                channels,
+                &mut self.pending,
+                &mut self.chunk,
+                Some(partial),
+                out,
+            );
+            if (out.len() - before) / channels >= wanted {
+                break;
+            }
+            self.pending.clear();
+            partial = 0;
+        }
         out.truncate(before + wanted.min((out.len() - before) / channels) * channels);
         self.pending.clear();
     }
@@ -166,6 +176,25 @@ mod tests {
         let peak = out.iter().fold(0f32, |m, s| m.max(s.abs()));
         assert!((0.45..0.55).contains(&peak), "the level is kept: {peak}");
         assert!(converter.delay() > 0);
+    }
+
+    /// A last piece of almost a whole chunk: the end of the sound and the
+    /// converter's delay come out in full, not cut at one chunk's output.
+    #[test]
+    fn the_end_of_the_sound_comes_out_whole() {
+        let mut converter = RateConverter::new(44_100, 48_000, 1);
+        let frames_in = 3 * CHUNK + 1000;
+        let mut out = Vec::new();
+        converter.process(&vec![0.25; frames_in], &mut out);
+        converter.finish(&mut out);
+        let wanted = (frames_in as f64 * 48_000. / 44_100.).ceil() as usize + converter.delay();
+        // The chunks round their output a frame or so each; one chunk's worth
+        // in the end lost about 45 frames.
+        assert!(
+            out.len().abs_diff(wanted) <= 4,
+            "{} frames out, {wanted} wanted",
+            out.len()
+        );
     }
 
     /// Six channels stay six, each with its own signal: a 5.1 file at

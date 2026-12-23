@@ -7,15 +7,17 @@
 //! canvases only paint that list where layout put them.
 
 use super::layout::{self, ROW_PITCH, SEGMENT_HEIGHT, THICK, THIN, VIS};
+use super::picture::TitleCover;
 use super::sevenseg::{self, Cell};
 use super::theme::{ACCENT, DANGER, LEVEL_HIGH, LEVEL_TOP, MUTED, SEGMENT_OFF, TEXT, hsla};
 use super::transport::READOUT_LINGER;
+use super::widgets::{probe, tip};
 use super::{Player, vis_menu};
 use crate::audio::Status;
 use crate::vis::{self, Bands, Mode, ScopeStyle, Style, Zone};
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The scrolling title's speed and the gap before it comes round again, in
@@ -150,6 +152,25 @@ const COVER_AT: (f32, f32) = (4., 3.);
 const COVER_SIDE: f32 = 44.;
 const COVER_SHIFT: f32 = 46.;
 const PREVIEW_SIDE: f32 = 250.;
+/// The stream info's text, and the smaller one it takes when the items don't
+/// fit: beside a cover, a CD's FLAC doesn't at the first.
+const INFO_TEXT: (f32, f32) = (11., 10.);
+/// The space between the items: the usual one, and the least when they need
+/// the room.
+const INFO_GAP: (f32, f32) = (12., 4.);
+/// Less room than this shows nothing of a cut item, not even its "...".
+const INFO_LEAST: f32 = 12.;
+/// The room left under the preview, so it never touches the window's edge.
+const PREVIEW_MARGIN: f32 = 4.;
+
+/// The preview's side in a window `window_height` tall, in design units: 250,
+/// or what there is room for under the cover (with the playlist and the
+/// equalizer hidden), so the window's edge never cuts it.
+fn preview_side(window_height: f32) -> f32 {
+    let top = layout::STRIP_HEIGHT + layout::RIGHT_GLASS.1 + COVER_AT.1 + COVER_SIDE + 4.;
+    // The panel's border takes 2 units beside the picture.
+    (window_height - top - 2. - PREVIEW_MARGIN).min(PREVIEW_SIDE)
+}
 
 /// How far the title and the info start from the glass's left: past the
 /// cover when there is one.
@@ -157,36 +178,62 @@ pub(crate) fn cover_shift(has_cover: bool) -> f32 {
     if has_cover { COVER_SHIFT } else { 0. }
 }
 
+/// How the stream info's items share `room`: the gap between them, and the
+/// first that doesn't fit whole, with the room left for it. It is cut with
+/// "..." and ends the row, which never wraps or runs past the glass.
+fn info_fit(widths: &[f32], room: f32) -> (f32, Option<(usize, f32)>) {
+    let between = widths.len().saturating_sub(1).max(1) as f32;
+    let gap = ((room - widths.iter().sum::<f32>()) / between).clamp(INFO_GAP.1, INFO_GAP.0);
+    let mut used = 0.;
+    for (i, width) in widths.iter().enumerate() {
+        let start = if i == 0 { 0. } else { used + gap };
+        // The gap is worked out from the same widths: rounding is no cut.
+        if start + width > room + 0.01 {
+            return (gap, Some((i, (room - start).max(0.))));
+        }
+        used = start + width;
+    }
+    (gap, None)
+}
+
 /// How often the live bitrate is read: Winamp's once a second.
 const LIVE_BITRATE_EVERY: Duration = Duration::from_secs(1);
 
 impl Player {
+    /// The cover preview's side in the window as it is now, in design units.
+    pub(crate) fn cover_preview_side(&self) -> f32 {
+        preview_side(f32::from(self.window_size().height) / self.scale())
+    }
+
     /// The cover the glass shows: the playing track's, decoded once. A track
     /// that changed starts reading its cover off the window's thread; until it
     /// is there, and for a track with none or a station, the glass has none.
-    fn title_cover_for_glass(&mut self, cx: &mut Context<Self>) -> Option<Arc<Image>> {
-        let track = self.track.as_ref()?;
-        if matches!(track.location, crate::playlist::Location::Url(_)) {
+    fn title_cover_for_glass(&mut self, cx: &mut Context<Self>) -> Option<TitleCover> {
+        let file = self
+            .track
+            .as_ref()
+            .and_then(|track| Some((track.id, track.location.file()?.to_path_buf())));
+        let Some((id, file)) = file else {
+            // Nothing to show again: the last cover's memory goes.
+            self.title_cover = None;
             return None;
-        }
-        let id = track.id;
-        if let Some((cached, image)) = &self.title_cover
+        };
+        if let Some((cached, cover)) = &self.title_cover
             && *cached == id
         {
-            return image.clone();
+            return cover.clone();
         }
-        let file = track.location.file()?.to_path_buf();
         if self.title_cover_loading != Some(id) {
             self.title_cover_loading = Some(id);
             cx.spawn(async move |this: WeakEntity<Player>, cx: &mut AsyncApp| {
-                let image = cx
+                let cover = cx
                     .background_spawn(async move {
-                        crate::media::cover(&file).and_then(super::card::cover_image)
+                        crate::media::cover(&file).and_then(|bytes| TitleCover::decode(&bytes))
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.title_cover_loading = None;
-                    this.title_cover = Some((id, image));
+                    this.title_cover = Some((id, cover));
                     this.right_view.update(cx, |_, cx| cx.notify());
                 });
             })
@@ -374,7 +421,14 @@ impl Player {
             self.bars.clear();
             return;
         }
-        self.engine.latest_samples(&mut self.samples);
+        // Once nothing plays, the tap can still hold the last of the sound (a
+        // hidden window asks for no silence), and the bars would stand
+        // mid-height for good, drawn every frame: silence lets them fall.
+        if self.engine.status() == Status::Playing {
+            self.engine.latest_samples(&mut self.samples);
+        } else {
+            self.samples.fill(0.);
+        }
         if settings.mode == Mode::Spectrum {
             let rate = self.engine.output_rate();
             let (count, _, _) = Self::band_geometry(settings.bands);
@@ -559,10 +613,85 @@ impl Player {
         self.title_hold = Some(now + TITLE_HOLD);
     }
 
-    /// The scrolling title's line and colour: a slider's readout while it
-    /// moves, a notice, a file's error, the current track, or what to do
-    /// first.
-    fn title_text(&self) -> (String, u32) {
+    /// The stream info (spec 3): one row under the title, as wide as `room`
+    /// design units. Cut short, the row's tooltip says all of it.
+    fn stream_info_row(&self, room: f32, window: &mut Window, cx: &App) -> Stateful<Div> {
+        let items = self
+            .track
+            .as_ref()
+            .filter(|_| self.error.is_none())
+            .map(|track| crate::format::stream_info(&track.meta, self.live_kbps_of(track.id)))
+            .unwrap_or_default();
+        let mut text_font = font(cx.theme().font_family.clone());
+        text_font.features = super::theme::tabular_numbers();
+        let widths_at = |units: f32| -> Vec<f32> {
+            items
+                .iter()
+                .map(|item| {
+                    let run = TextRun {
+                        len: item.len(),
+                        font: text_font.clone(),
+                        color: hsla(MUTED),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let line = window.text_system().shape_line(
+                        item.clone().into(),
+                        self.u(units),
+                        &[run],
+                        None,
+                    );
+                    f32::from(line.width) / self.scale()
+                })
+                .collect()
+        };
+        let (mut text_size, mut widths) = (INFO_TEXT.0, widths_at(INFO_TEXT.0));
+        if info_fit(&widths, room).1.is_some() {
+            (text_size, widths) = (INFO_TEXT.1, widths_at(INFO_TEXT.1));
+        }
+        let (gap, cut) = info_fit(&widths, room);
+        let whole = cut.is_some().then(|| items.join(", "));
+        let mut shown = Vec::new();
+        for (i, item) in items.into_iter().enumerate() {
+            let cell = div()
+                .whitespace_nowrap()
+                .children(probe(format!("stream-info {i}")));
+            match cut {
+                Some((at, left)) if i == at => {
+                    if left >= INFO_LEAST {
+                        // What is left, to the pixel.
+                        shown.push(cell.flex_1().min_w_0().truncate().child(item));
+                    }
+                    break;
+                }
+                _ => shown.push(cell.flex_none().child(item)),
+            }
+        }
+        let row = div()
+            .id("stream-info")
+            .children(probe("stream-info"))
+            .size_full()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .gap(self.u(gap))
+            .text_size(self.u(text_size))
+            .line_height(self.u(layout::INFO.3))
+            .text_color(hsla(MUTED))
+            .font_features(super::theme::tabular_numbers())
+            .children(shown);
+        match whole {
+            Some(whole) => row.tooltip(tip(whole)),
+            None => row,
+        }
+    }
+
+    /// The scrolling title's line, its colour and whether it may scroll: a
+    /// slider's readout while it moves, a notice, a file's error, the current
+    /// track, or what to do first. The two hints of an empty display stand
+    /// still.
+    fn title_text(&self) -> (String, u32, bool) {
         let passing = passing_line(
             Instant::now(),
             self.readout.as_ref(),
@@ -570,11 +699,11 @@ impl Player {
             self.refusal.as_ref(),
             self.notice.as_ref(),
         );
-        if let Some(line) = passing {
-            return line;
+        if let Some((line, color)) = passing {
+            return (line, color, true);
         }
         if let Some(error) = &self.error {
-            return (error.clone(), DANGER);
+            return (error.clone(), DANGER, true);
         }
         match &self.track {
             Some(track) if self.link.is_some() => {
@@ -582,18 +711,18 @@ impl Player {
                     Some(super::Link::Reconnecting) => crate::format::reconnecting(&track.name()),
                     _ => crate::format::connecting(&track.name()),
                 };
-                (line, MUTED)
+                (line, MUTED, true)
             }
             Some(track) => {
                 let number = self.playlist.index_of(track.id).map(|index| index + 1);
                 let name = self.playing_name().unwrap_or_else(|| track.name());
                 let line = crate::format::title_line(number, &name, track.meta.duration);
-                (line, ACCENT)
+                (line, ACCENT, true)
             }
             None if self.playlist.is_empty() => {
-                ("Open files with the eject button or L".into(), MUTED)
+                ("Open files with the eject button or L".into(), MUTED, false)
             }
-            None => ("Double-click a track or press X".into(), MUTED),
+            None => ("Double-click a track or press X".into(), MUTED, false),
         }
     }
 
@@ -606,9 +735,14 @@ impl Player {
     ) -> impl IntoElement + use<> {
         let (x, y, w, h) = layout::RIGHT_GLASS;
         let cover = self.title_cover_for_glass(cx);
+        // A square that is gone sends no "pointer left": the pointer is
+        // forgotten with it, or the next cover's preview would pop up.
+        if cover.is_none() {
+            self.cover_hover = false;
+        }
         // The title and the info start after the cover when there is one.
         let shift = cover_shift(cover.is_some());
-        let (text, color) = self.title_text();
+        let (text, color, may_scroll) = self.title_text();
         let font_size = self.u(13.);
         let font = font(cx.theme().font_family.clone());
         let run = TextRun {
@@ -623,8 +757,8 @@ impl Player {
             .text_system()
             .shape_line(text.clone().into(), font_size, &[run], None);
         let box_width = self.u(layout::TITLE.2 - shift);
-        let scrolls = line.width > box_width && color != MUTED;
-        self.title_scrolling = scrolls && !self.reduce_motion;
+        let cut = line.width > box_width;
+        self.title_scrolling = cut && may_scroll && !self.reduce_motion;
         // A refusal stays until its whole text has gone by once; standing
         // still, a readout's time twice over.
         let moving = self.title_scrolling;
@@ -660,29 +794,31 @@ impl Player {
             .size_full()
             .into_any_element()
         } else {
-            if !scrolls {
+            if !(cut && may_scroll) {
                 self.title_offset = 0.;
             }
             // The text in a child of its own, as in the playlist rows: a flex
             // container lays its text out at full width, so the line was
             // clipped with no ellipsis when reduce motion keeps it still.
-            div()
+            let still = div()
+                .id("title-line")
                 .size_full()
                 .flex()
                 .items_center()
                 .text_size(font_size)
                 .text_color(hsla(color))
-                .child(div().flex_1().min_w_0().truncate().child(text))
-                .into_any_element()
+                .child(div().flex_1().min_w_0().truncate().child(text.clone()));
+            // Cut and standing still, as under reduce motion: the whole line,
+            // with what to do about an error, on hover.
+            if cut {
+                still.tooltip(tip(text)).into_any_element()
+            } else {
+                still.into_any_element()
+            }
         };
-        let info = self
-            .track
-            .as_ref()
-            .filter(|_| self.error.is_none())
-            .map(|track| crate::format::stream_info(&track.meta, self.live_kbps_of(track.id)))
-            .unwrap_or_default();
+        let info = self.stream_info_row(layout::INFO.2 - shift, window, cx);
         let preview = (self.cover_hover).then(|| cover.clone()).flatten();
-        let square = cover.map(|image| {
+        let square = cover.map(|cover| {
             div()
                 .id("title-cover")
                 .absolute()
@@ -696,12 +832,13 @@ impl Player {
                     }
                 }))
                 .child(
-                    img(image)
+                    img(cover.square)
                         .size(self.u(COVER_SIDE))
                         .object_fit(ObjectFit::Cover),
                 )
         });
-        let preview = preview.map(|image| {
+        let side = self.cover_preview_side();
+        let preview = preview.map(|cover| {
             // Floating beside the cover, above what lies under it.
             deferred(
                 div()
@@ -709,14 +846,14 @@ impl Player {
                     .absolute()
                     .left(self.u(COVER_AT.0))
                     .top(self.u(COVER_AT.1 + COVER_SIDE + 4.))
-                    .size(self.u(PREVIEW_SIDE + 2.))
+                    .size(self.u(side + 2.))
                     .bg(hsla(super::theme::PANEL))
                     .border_1()
                     .border_color(hsla(super::theme::LINE))
                     .occlude()
                     .child(
-                        img(image)
-                            .size(self.u(PREVIEW_SIDE))
+                        img(cover.preview)
+                            .size(self.u(side))
                             .object_fit(ObjectFit::Contain),
                     ),
             )
@@ -732,6 +869,10 @@ impl Player {
             .bg(hsla(super::theme::DISPLAY))
             .border_1()
             .border_color(hsla(super::theme::LINE))
+            // The hand where a double click has something to open.
+            .when(self.playlist.current().is_some(), |glass| {
+                glass.cursor_pointer()
+            })
             // A double click opens File info for the playing track (BS52).
             .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                 if event.click_count() >= 2 {
@@ -757,13 +898,7 @@ impl Player {
                     .top(self.u(layout::INFO.1))
                     .w(self.u(layout::INFO.2 - shift))
                     .h(self.u(layout::INFO.3))
-                    .flex()
-                    .items_center()
-                    .gap(self.u(12.))
-                    .text_size(self.u(11.))
-                    .text_color(hsla(MUTED))
-                    .font_features(super::theme::tabular_numbers())
-                    .children(info),
+                    .child(info),
             )
     }
 }
@@ -773,10 +908,34 @@ mod tests {
     // Named imports: the window's glob import brings GPUI's own `test`
     // attribute along.
     use super::{
-        ACCENT, DANGER, NOTICE_FOR, READOUT_LINGER, TITLE_HOLD, passing_line, refusal_time,
-        title_step,
+        ACCENT, DANGER, NOTICE_FOR, PREVIEW_SIDE, READOUT_LINGER, TITLE_HOLD, info_fit,
+        passing_line, preview_side, refusal_time, title_step,
     };
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_stream_info_closes_up_and_then_cuts_the_last_item_that_has_room() {
+        let usual = [60., 50., 40., 40.];
+        assert_eq!(info_fit(&usual, 234.), (12., None));
+        assert_eq!(info_fit(&usual, 214.), (8., None), "closer together");
+        assert_eq!(
+            info_fit(&usual, 188.),
+            (4., Some((3, 26.))),
+            "the last is cut to what is left"
+        );
+        assert_eq!(info_fit(&[100., 60., 45.], 188.), (4., Some((2, 20.))));
+        assert_eq!(info_fit(&[200.], 188.), (4., Some((0, 188.))));
+        assert_eq!(info_fit(&[], 188.), (12., None));
+    }
+
+    #[test]
+    fn the_cover_preview_is_as_large_as_the_window_has_room_for() {
+        assert_eq!(preview_side(602.), PREVIEW_SIDE, "the playlist shows");
+        // Playlist and equalizer hidden: the window ends 103 units under the
+        // preview's top.
+        assert_eq!(preview_side(186.), 97.);
+        assert_eq!(preview_side(306.), 217., "only the equalizer");
+    }
 
     #[test]
     fn a_moving_slider_goes_before_a_notice_and_a_notice_before_the_track() {

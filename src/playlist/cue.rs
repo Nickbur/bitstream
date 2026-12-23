@@ -83,7 +83,11 @@ pub fn parse(text: &str) -> Sheet {
         let (command, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         match command.to_ascii_uppercase().as_str() {
             "FILE" => {
-                finish(&mut sheet, &mut track);
+                // EAC's per-track rips open a track (TRACK, INDEX 00) at the
+                // end of one file and start it (INDEX 01) in the next.
+                if track.as_ref().is_some_and(|(_, has_start)| *has_start) {
+                    finish(&mut sheet, &mut track);
+                }
                 sheet.files.push(CueFile {
                     name: file_name(rest),
                     tracks: Vec::new(),
@@ -261,6 +265,24 @@ FILE "Okean Elzy - Gloria.wav" WAVE
         assert_eq!(sheet.files[1].name, "disc 2.flac");
         assert_eq!(sheet.files[1].tracks[0].title.as_deref(), Some("Intro"));
         assert_eq!(sheet.title, None);
+    }
+
+    #[test]
+    fn a_track_begun_in_one_file_and_started_in_the_next_is_kept() {
+        let sheet = parse(
+            "FILE \"01.wav\" WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n\
+             TRACK 02 AUDIO\nTITLE Two\nINDEX 00 03:00:00\n\
+             FILE \"02.wav\" WAVE\nINDEX 01 00:00:00\n\
+             TRACK 03 AUDIO\nINDEX 00 02:00:00\n\
+             FILE \"03.wav\" WAVE\nINDEX 01 00:00:00\n",
+        );
+        let numbers: Vec<Vec<u32>> = sheet
+            .files
+            .iter()
+            .map(|file| file.tracks.iter().map(|t| t.number).collect())
+            .collect();
+        assert_eq!(numbers, [[1], [2], [3]]);
+        assert_eq!(sheet.files[1].tracks[0].title.as_deref(), Some("Two"));
     }
 
     #[test]

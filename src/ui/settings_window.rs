@@ -7,9 +7,10 @@
 
 use super::Player;
 use super::layout::STRIP_HEIGHT;
+use super::platform;
 use super::theme::{ACCENT, DANGER, INPUT, MUTED, STRIP, TEXT, hsla};
 use super::title_bar::strip_button;
-use super::widgets::{button, button_when, hand_over_row};
+use super::widgets::{button, button_when, hand_over_row, tip};
 use crate::audio::devices::{self, OutputDevice};
 use crate::hotkeys::{self, Action, Capture, Pressed, Refusal, Registry};
 use crate::settings::{ReplayGain, SCALES, TrackCard};
@@ -369,6 +370,8 @@ pub struct SettingsWindow {
     hotkey_focus: Vec<(Action, FocusHandle)>,
     /// Takes the keys while a hotkey field listens.
     interceptor: Option<Subscription>,
+    /// The work area of the screen the window opened on.
+    room: Option<Size<Pixels>>,
 }
 
 impl SettingsWindow {
@@ -402,6 +405,11 @@ impl SettingsWindow {
                     this.seen = settings;
                     if rescaled {
                         window.resize(this.window_size());
+                        // Grown where it stands, it could reach past the
+                        // screen, its Close first.
+                        let native = platform::native(window);
+                        cx.spawn(async move |_, _| platform::keep_in_work_area(native))
+                            .detach();
                     }
                     cx.notify();
                 }
@@ -453,11 +461,18 @@ impl SettingsWindow {
             autostart_error: None,
             explorer_menu: !sandboxed && explorer_menu_on(),
             explorer_error: None,
-            update: UpdateStatus::Idle,
+            update: player
+                .read(cx)
+                .update_found
+                .clone()
+                .map_or(UpdateStatus::Idle, |found| {
+                    UpdateStatus::Available(Box::new(found))
+                }),
             listening: None,
             refused: None,
         };
         SettingsWindow {
+            room: work_area(window, cx),
             player,
             state,
             local: Rc::new(RefCell::new(local)),
@@ -470,12 +485,12 @@ impl SettingsWindow {
     }
 
     fn scale(&self) -> f32 {
-        f32::from(settings_scale(self.seen.scale)) / 100.
+        fitted_scale(self.seen.scale, SIZE, self.room)
     }
 
     /// The window's size at the scale the player has.
     pub fn window_size(&self) -> Size<Pixels> {
-        window_size(self.seen.scale)
+        window_size(self.seen.scale, self.room)
     }
 
     fn u(&self, units: f32) -> Pixels {
@@ -522,6 +537,7 @@ impl SettingsWindow {
             )
             .child(
                 strip_button("settings-close", "icons/close.svg", scale)
+                    .tooltip(tip("Close (Esc)"))
                     .on_click(|_, window, _| window.remove_window()),
             )
     }
@@ -1091,9 +1107,8 @@ impl SettingsWindow {
         );
         #[cfg(not(windows))]
         items.push(
-            item("default-player", SettingField::render(|_, _, _| div())).description(
-                "In Finder, select an audio file, open Get Info, choose Bitstream under Open with and click Change All.",
-            ),
+            item("default-player", SettingField::render(|_, _, _| div()))
+                .description(DEFAULT_PLAYER_IN_FINDER),
         );
         if cfg!(windows) {
             let description = match &local.borrow().explorer_error {
@@ -1373,9 +1388,29 @@ pub(super) fn settings_scale(player: u16) -> u16 {
     player.max(100)
 }
 
-/// The window's size for the player's scale of `scale` percent.
-pub fn window_size(scale: u16) -> Size<Pixels> {
-    let scale = f32::from(settings_scale(scale)) / 100.;
+/// The work area of the screen `window` is on: without the taskbar and the
+/// Dock.
+pub(super) fn work_area(window: &Window, cx: &App) -> Option<Size<Pixels>> {
+    let display = window.display(cx).or_else(|| cx.primary_display());
+    display.map(|display| display.visible_bounds().size)
+}
+
+/// The scale a window of `design` units at 100% is drawn at: the player's
+/// (`settings_scale`), made smaller where the work area `room` has no space
+/// for it, so no part of the window lies off the screen.
+pub(super) fn fitted_scale(player: u16, design: (f32, f32), room: Option<Size<Pixels>>) -> f32 {
+    let scale = f32::from(settings_scale(player)) / 100.;
+    room.map_or(scale, |room| {
+        scale
+            .min(f32::from(room.width) / design.0)
+            .min(f32::from(room.height) / design.1)
+    })
+}
+
+/// The window's size for the player's scale of `scale` percent on a screen
+/// with `room`.
+pub fn window_size(scale: u16, room: Option<Size<Pixels>>) -> Size<Pixels> {
+    let scale = fitted_scale(scale, SIZE, room);
     size(px(SIZE.0 * scale), px(SIZE.1 * scale))
 }
 
@@ -1383,9 +1418,9 @@ pub fn window_size(scale: u16) -> Size<Pixels> {
 /// when it stands still.
 fn tray_description() -> &'static str {
     if cfg!(target_os = "macos") {
-        "The menu bar icon shows the spectrum while the player is hidden or minimized. It stands still with Reduce motion on."
+        "The menu bar icon shows the spectrum while music plays. It stands still with Reduce motion on."
     } else {
-        "The tray icon shows the spectrum while the player is hidden or minimized; pin it on the taskbar to see it. It stands still with animations turned off in Windows."
+        "The tray icon shows the spectrum while music plays; pin it on the taskbar to see it. It stands still with animations turned off in Windows."
     }
 }
 
@@ -1461,6 +1496,10 @@ fn set_autostart(local: &Rc<RefCell<Local>>, on: bool) {
     // The system's login item is the only record of it.
     local.autostart = crate::autostart::is_enabled();
 }
+
+/// macOS has no page for the default player: this is how it is chosen.
+#[cfg(not(windows))]
+pub(crate) const DEFAULT_PLAYER_IN_FINDER: &str = "In Finder, select an audio file, open Get Info, choose Bitstream under Open with and click Change All.";
 
 #[cfg(windows)]
 pub(crate) fn explorer_menu_on() -> bool {
@@ -1687,6 +1726,14 @@ impl SettingsWindow {
     pub(crate) fn listening(&self) -> Option<Action> {
         self.local.borrow().listening
     }
+
+    /// The version About offers to install, if any.
+    pub(crate) fn update_offered(&self) -> Option<String> {
+        match &self.local.borrow().update {
+            UpdateStatus::Available(available) => Some(available.version.clone()),
+            _ => None,
+        }
+    }
 }
 
 impl Focusable for SettingsWindow {
@@ -1756,9 +1803,10 @@ pub fn bind_keys(cx: &mut App) {
 mod tests {
     use super::{
         CRATE_NOTICES, DANGER, FORMATS, ITEMS, MUTED, NATIVE_NOTICES, SIDEBAR_WIDTH, SIZE,
-        WAITING_NOTE, autostart_failed, check_failed, explorer_failed, field_note, install_failed,
-        notices_url, output_devices, settings_scale, window_size,
+        WAITING_NOTE, autostart_failed, check_failed, explorer_failed, field_note, fitted_scale,
+        install_failed, notices_url, output_devices, settings_scale, window_size,
     };
+    use gpui_kit::{px, size};
     use std::path::Path;
 
     #[test]
@@ -1769,8 +1817,23 @@ mod tests {
         // gpui-component stacks a page 480 px wide or less.
         let page = SIZE.0 - SIDEBAR_WIDTH;
         assert!(page * f32::from(settings_scale(75)) / 100. > 480.);
-        let at_85 = window_size(85);
+        let at_85 = window_size(85, None);
         assert_eq!((f32::from(at_85.width), f32::from(at_85.height)), SIZE);
+    }
+
+    #[test]
+    fn the_window_is_drawn_no_larger_than_the_work_area() {
+        // 1920 x 1080 at Windows' 150% with its taskbar: 1280 x 672.
+        let laptop = Some(size(px(1280.), px(672.)));
+        for player in [150, 200] {
+            let fitted = window_size(player, laptop);
+            assert!((f32::from(fitted.height) - 672.).abs() < 0.01, "{fitted:?}");
+            assert!(f32::from(fitted.width) < 1280., "in proportion: {fitted:?}");
+        }
+        assert_eq!(fitted_scale(100, SIZE, laptop), 1., "it fits as it is");
+        assert_eq!(fitted_scale(200, SIZE, None), 2.);
+        let narrow = Some(size(px(720.), px(2000.)));
+        assert_eq!(fitted_scale(200, SIZE, narrow), 1., "the width holds too");
     }
 
     #[test]

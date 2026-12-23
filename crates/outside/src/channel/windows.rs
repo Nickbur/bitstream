@@ -11,11 +11,12 @@ use windows_sys::Win32::Foundation::{
     ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-    TokenUser,
+    GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
@@ -74,7 +75,8 @@ impl Listener {
 
 /// A connection to the app; `NotFound` when nobody listens.
 pub(crate) fn connect(id: &str) -> io::Result<File> {
-    let path = path(id, &user_sid()?);
+    let user = user_sid()?;
+    let path = path(id, &user);
     let since = Instant::now();
     loop {
         let opened = OpenOptions::new()
@@ -91,7 +93,13 @@ pub(crate) fn connect(id: &str) -> io::Result<File> {
             {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            opened => return opened,
+            opened => {
+                let pipe = opened?;
+                // Another user can make a pipe of this name while the app is
+                // closed, to be sent the commands.
+                expect_owner(&pipe, &user)?;
+                return Ok(pipe);
+            }
         }
     }
 }
@@ -139,7 +147,10 @@ unsafe impl Send for Access {}
 impl Access {
     /// One user, and nobody inherits anything.
     fn only(user: &str) -> io::Result<Access> {
-        let text = wide(&format!("D:P(A;;GA;;;{user})"));
+        // The owner is named too: a process run as administrator would
+        // otherwise leave the pipe to the Administrators group, and the
+        // caller checks who owns it.
+        let text = wide(&format!("O:{user}D:P(A;;GA;;;{user})"));
         let mut descriptor = null_mut();
         // SAFETY: `text` ends with a zero; the descriptor is freed by Drop.
         let made = unsafe {
@@ -194,8 +205,46 @@ fn user_sid() -> io::Result<String> {
     // SAFETY: a successful call left a TOKEN_USER at the start of the buffer,
     // whose SID points into it.
     let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    sid_text(sid)
+}
+
+/// Refuse a pipe that `user` doesn't own.
+fn expect_owner(pipe: &File, user: &str) -> io::Result<()> {
+    let mut owner = null_mut();
+    let mut descriptor = null_mut();
+    // SAFETY: the handle is open; the descriptor, which `owner` points into,
+    // is freed below.
+    let failed = unsafe {
+        GetSecurityInfo(
+            pipe.as_raw_handle(),
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if failed != 0 {
+        return Err(io::Error::from_raw_os_error(failed as i32));
+    }
+    let owner = sid_text(owner);
+    // SAFETY: the system allocated the descriptor for this call.
+    unsafe { LocalFree(descriptor) };
+    if owner? != user {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the pipe of this name belongs to another user, so nothing was sent to it",
+        ));
+    }
+    Ok(())
+}
+
+/// A SID in its written form.
+fn sid_text(sid: PSID) -> io::Result<String> {
     let mut text = null_mut();
-    // SAFETY: `sid` is valid while `buffer` lives; the text is freed below.
+    // SAFETY: the caller's `sid` is valid; the text is freed below.
     if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -221,6 +270,17 @@ mod tests {
             path("net.burakov.Bitstream", "S-1-5-21-7"),
             r"\\.\pipe\net.burakov.Bitstream.S-1-5-21-7"
         );
+    }
+
+    #[test]
+    fn a_pipe_of_another_owner_is_refused() {
+        let id = format!("net.burakov.test-{}-owner", std::process::id());
+        let _listener = Listener::open(&id).expect("a listener");
+        let user = user_sid().expect("this process has a user");
+        let pipe = connect(&id).expect("our own pipe");
+        let error = expect_owner(&pipe, "S-1-5-18").expect_err("not the system's");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(expect_owner(&pipe, &user).is_ok());
     }
 
     #[test]

@@ -911,6 +911,7 @@ dependencies = [
  "outside",
  "serde",
  "serde_json",
+ "winresource",
 ]
 
 [[package]]
