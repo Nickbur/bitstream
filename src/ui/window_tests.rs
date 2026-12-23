@@ -1691,6 +1691,12 @@ fn a_scrolling_title_adds_no_frames_to_the_visualization() {
     let mut window = Window::open("frame-rate", Window::silent());
     window.add(three_tones(), true);
     window.wait(300);
+    // The visualization moves only while sound plays, and without an audio
+    // output (a build server) the title line holds the "No sound output"
+    // notice: there are no frames to compare.
+    if window.read(|player| player.engine.output_rate()) == 0 {
+        return;
+    }
     let name = |window: &mut Window, title: String| {
         window.update(|player, _, cx| {
             let track = player.track.as_mut().expect("a track plays");
