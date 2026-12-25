@@ -748,7 +748,7 @@ fn a_file_plays_to_its_end_or_fails_with_a_reason() {
     engine.load(track(missing, 0., None, 1), true);
     let wav = test_wav(44_100, 2, 0.2);
     engine.load(track(&wav, 0., None, 2), true);
-    let events = wait_for(&engine, |events, engine| {
+    let events = wait_within(&engine, plays_out_within(), |events, engine| {
         events.contains(&Event::Finished) || (engine.output_rate() == 0 && events.len() >= 2)
     });
     let _ = std::fs::remove_file(&wav);
@@ -761,11 +761,38 @@ fn a_file_plays_to_its_end_or_fails_with_a_reason() {
     }
 }
 
-/// Events until `done` says so, or five seconds. `NoOutput` is left out: a
+/// Events until `done` says so, or five seconds.
+fn wait_for(engine: &Engine, done: impl Fn(&[Event], &Engine) -> bool) -> Vec<Event> {
+    wait_within(engine, Duration::from_secs(5), done)
+}
+
+/// Events until the track has played out. That takes real time: the output
+/// opens and the last of the sound goes through the device, which on a loaded
+/// build machine has taken longer than five seconds. A machine without an
+/// output device never plays it out and waits as long as for any event.
+fn wait_until_finished(engine: &Engine) -> Vec<Event> {
+    wait_within(engine, plays_out_within(), |events, _| {
+        events.contains(&Event::Finished)
+    })
+}
+
+fn plays_out_within() -> Duration {
+    if super::devices::list().is_empty() {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_secs(20)
+    }
+}
+
+/// Events until `done` says so, or `limit`. `NoOutput` is left out: a
 /// machine without an output device (a build server) gets it once a track
 /// should play, and the tests run on both kinds of machine.
-fn wait_for(engine: &Engine, done: impl Fn(&[Event], &Engine) -> bool) -> Vec<Event> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+fn wait_within(
+    engine: &Engine,
+    limit: Duration,
+    done: impl Fn(&[Event], &Engine) -> bool,
+) -> Vec<Event> {
+    let deadline = Instant::now() + limit;
     let mut events = Vec::new();
     while Instant::now() < deadline {
         events.extend(
@@ -796,7 +823,7 @@ fn a_range_of_a_file_plays_from_its_start_to_its_end() {
     assert!((start - 0.5).abs() < 0.01, "starts at the range: {start}");
     engine.play();
     let begun = Instant::now();
-    let events = wait_for(&engine, |events, _| events.contains(&Event::Finished));
+    let events = wait_until_finished(&engine);
     let _ = std::fs::remove_file(&wav);
     if engine.output_rate() > 0 {
         assert!(events.contains(&Event::Finished), "{events:?}");
@@ -858,7 +885,7 @@ fn a_cued_track_waits_paused_at_its_position() {
         "paused: no time passes"
     );
     engine.play();
-    let events = wait_for(&engine, |events, _| events.contains(&Event::Finished));
+    let events = wait_until_finished(&engine);
     let _ = std::fs::remove_file(&wav);
     if engine.output_rate() > 0 {
         assert!(events.contains(&Event::Finished), "{events:?}");
@@ -881,7 +908,7 @@ fn a_new_output_device_takes_over_where_the_old_one_was() {
     engine.set_device(devices::list().first().map(|device| device.id.clone()));
     std::thread::sleep(Duration::from_millis(100));
     let after = engine.position();
-    let events = wait_for(&engine, |events, _| events.contains(&Event::Finished));
+    let events = wait_until_finished(&engine);
     let _ = std::fs::remove_file(&wav);
     if engine.output_rate() > 0 {
         assert!(before > 0.2, "{before}");
@@ -913,7 +940,7 @@ fn a_device_switch_after_the_decoder_reached_the_end_keeps_the_tail() {
     }
     let before = engine.position();
     engine.set_device(devices::list().first().map(|device| device.id.clone()));
-    let events = wait_for(&engine, |events, _| events.contains(&Event::Finished));
+    let events = wait_until_finished(&engine);
     let _ = std::fs::remove_file(&wav);
     if engine.output_rate() > 0 {
         assert!(events.contains(&Event::Finished), "{events:?}");
@@ -945,7 +972,7 @@ fn a_seek_after_the_decoder_reached_the_end_plays_out_and_stops() {
     assert!(matches!(events[..], [Event::Loaded(_)]), "{events:?}");
     wait_until_position(&engine, 0.45);
     engine.seek(0.5);
-    let events = wait_for(&engine, |events, _| events.contains(&Event::Finished));
+    let events = wait_until_finished(&engine);
     let _ = std::fs::remove_file(&wav);
     if engine.output_rate() > 0 {
         assert!(events.contains(&Event::Finished), "{events:?}");
@@ -967,7 +994,7 @@ fn play_after_a_pause_in_the_last_moments_plays_the_rest() {
     engine.pause();
     std::thread::sleep(Duration::from_millis(100));
     engine.play();
-    let events = wait_for(&engine, |events, _| events.contains(&Event::Finished));
+    let events = wait_until_finished(&engine);
     let _ = std::fs::remove_file(&wav);
     if engine.output_rate() > 0 {
         assert!(events.contains(&Event::Finished), "{events:?}");
@@ -1014,7 +1041,7 @@ fn the_output_is_let_go_while_nothing_plays_and_comes_back_at_play() {
     );
     let resumed = Instant::now();
     engine.play();
-    let events = wait_for(&engine, |events, _| events.contains(&Event::Finished));
+    let events = wait_until_finished(&engine);
     let _ = std::fs::remove_file(&wav);
     assert!(events.contains(&Event::Finished), "{events:?}");
     let left = 1.0 - at;
